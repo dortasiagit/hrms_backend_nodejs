@@ -316,7 +316,7 @@ sessionRouter.delete(
       req.params.sessionId,
       req.auth.userId,
     ]);
-    await query('UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE session_id = $1 AND revoked_at IS NULL', [
+    await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE session_id = $1 AND revoked_at IS NULL', [
       req.params.sessionId,
     ]);
     await recordSecurityLog(req.auth.userId, 'session_revoked', 'Signed out a device session.');
@@ -332,7 +332,7 @@ sessionRouter.post(
       [req.auth.userId, req.auth.sessionId]
     );
     await query(
-      'UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL',
+      'UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND session_id <> $2 AND revoked_at IS NULL',
       [req.auth.userId, req.auth.sessionId]
     );
     await recordSecurityLog(req.auth.userId, 'sessions_revoked_others', 'Signed out all other device sessions.');
@@ -433,7 +433,7 @@ recoveryRouter.post(
     recoveryResetTokens.delete(token);
     if (req.body?.signOutAll) {
       await query('UPDATE public.user_sessions SET is_revoked = TRUE WHERE user_id = $1', [entry.userId]);
-      await query('UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
+      await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
         entry.userId,
       ]);
     }

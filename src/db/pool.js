@@ -3,16 +3,33 @@ import { env } from '../config/env.js';
 
 const { Pool } = pg;
 
-export const pool = new Pool({
-  host: env.db.host,
-  port: env.db.port,
-  database: env.db.database,
-  user: env.db.user,
-  password: env.db.password,
-  max: env.db.max,
-  idleTimeoutMillis: 30000,
-  connectionTimeoutMillis: 10000,
-});
+const isSupabase =
+  /supabase\.co|supabase\.com/i.test(env.db.connectionString || '') ||
+  /supabase\.co|supabase\.com/i.test(env.db.host || '');
+
+const effectiveMax = isSupabase ? Math.min(env.db.max || 5, 5) : env.db.max || 10;
+
+const poolConfig = env.db.connectionString
+  ? {
+      connectionString: env.db.connectionString,
+      ssl: env.db.ssl || isSupabase ? { rejectUnauthorized: false } : false,
+      max: effectiveMax,
+      idleTimeoutMillis: 15000,
+      connectionTimeoutMillis: 15000,
+    }
+  : {
+      host: env.db.host,
+      port: env.db.port,
+      database: env.db.database,
+      user: env.db.user,
+      password: env.db.password,
+      ssl: env.db.ssl || isSupabase ? { rejectUnauthorized: false } : false,
+      max: effectiveMax,
+      idleTimeoutMillis: 15000,
+      connectionTimeoutMillis: 15000,
+    };
+
+export const pool = new Pool(poolConfig);
 
 pool.on('error', (err) => {
   console.error('[DB] Unexpected idle client error:', err.message);

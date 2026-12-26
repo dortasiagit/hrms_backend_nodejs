@@ -398,13 +398,93 @@ leaveRouter.post(
   })
 );
 
+async function notifyCompanyAdmins(companyId, { type = 'leave', title, message, link = '/dashboard/approvals?tab=leave' }) {
+  try {
+    const admins = await query(
+      `SELECT DISTINCT user_id FROM public.company_memberships
+        WHERE company_id = $1 AND lower(role) IN ('owner', 'admin', 'administrator')`,
+      [companyId]
+    );
+    for (const row of admins.rows) {
+      await query(
+        `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [crypto.randomUUID(), row.user_id, type, title, message, link]
+      );
+    }
+  } catch (err) {
+    console.warn('[LEAVE NOTIFY ADMIN]', err.message);
+  }
+}
+
+async function notifyEmployeeUser(companyId, employeeId, { type = 'leave', title, message, link = '/dashboard/leave' }) {
+  try {
+    let targetUserId = null;
+    if (employeeId === 'EMP-001') {
+      const adm = await query(
+        `SELECT user_id FROM public.company_memberships
+          WHERE company_id = $1 AND lower(role) IN ('owner', 'admin', 'administrator')
+          ORDER BY created_at ASC LIMIT 1`,
+        [companyId]
+      );
+      targetUserId = adm.rows[0]?.user_id || null;
+    } else {
+      const el = await query(
+        'SELECT user_id FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+        [companyId, employeeId]
+      );
+      targetUserId = el.rows[0]?.user_id || null;
+    }
+    if (!targetUserId) return;
+    await query(
+      `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [crypto.randomUUID(), targetUserId, type, title, message, link]
+    );
+  } catch (err) {
+    console.warn('[LEAVE NOTIFY EMP]', err.message);
+  }
+}
+
+async function getEmployeeDisplayName(companyId, employeeId) {
+  if (employeeId === 'EMP-001') {
+    const adm = await query(
+      `SELECT p.full_name, u.email
+         FROM public.company_memberships cm
+         JOIN auth.users u ON u.id = cm.user_id
+         LEFT JOIN public.profiles p ON p.id = u.id
+        WHERE cm.company_id = $1 AND lower(cm.role) IN ('owner', 'admin', 'administrator')
+        ORDER BY cm.created_at ASC LIMIT 1`,
+      [companyId]
+    );
+    return adm.rows[0]?.full_name || adm.rows[0]?.email?.split('@')[0] || 'Administrator';
+  }
+  const r = await query('SELECT name FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1', [
+    companyId,
+    employeeId,
+  ]);
+  return r.rows[0]?.name || employeeId;
+}
+
 leaveRouter.get(
   '/requests',
   asyncHandler(async (req, res) => {
     if (req.access.isExternalSupervisor) return res.status(403).json({ success: false, message: 'Not authorised.' });
     const rows = req.access.isAdmin
       ? await query(
-          `SELECT l.*, r.name AS employee_name
+          `SELECT l.*,
+                  CASE
+                    WHEN l.employee_id = 'EMP-001' THEN COALESCE(
+                      (SELECT COALESCE(p.full_name, split_part(u.email, '@', 1))
+                         FROM public.company_memberships cm
+                         JOIN auth.users u ON u.id = cm.user_id
+                         LEFT JOIN public.profiles p ON p.id = u.id
+                        WHERE cm.company_id = l.company_id AND lower(cm.role) IN ('owner', 'admin', 'administrator')
+                        ORDER BY cm.created_at ASC LIMIT 1),
+                      'Administrator'
+                    )
+                    ELSE r.name
+                  END AS employee_name
              FROM public.leave_requests l
              LEFT JOIN public.employee_roster r ON r.company_id = l.company_id AND r.id = l.employee_id
             WHERE l.company_id = $1 ORDER BY l.created_at DESC`,
@@ -423,11 +503,14 @@ leaveRouter.post(
   '/requests',
   asyncHandler(async (req, res) => {
     const b = req.body || {};
-    const empId = req.access.isAdmin && b.employeeId ? b.employeeId : req.access.employeeId;
+    const empId = req.access.isAdmin && b.employeeId ? String(b.employeeId).trim() : req.access.employeeId;
     if (!empId) return res.status(403).json({ success: false, message: 'No employee linked.' });
 
     const { leaveType = 'annual', isEmergency = false, startDate, endDate, totalDays, reason, evidenceFileId } = b;
     if (!startDate || !endDate) return res.json({ success: false, message: 'Start and end dates are required.' });
+    if (new Date(endDate) < new Date(startDate)) {
+      return res.json({ success: false, message: 'End date cannot be before start date.' });
+    }
 
     const calcDays =
       totalDays != null
@@ -444,27 +527,58 @@ leaveRouter.post(
       [req.access.companyId, empId, startDate, endDate]
     );
     if (ov.rows.length > 0) {
-      return res.json({ success: false, message: 'You already have a pending or approved leave overlapping these dates.' });
+      return res.json({ success: false, message: 'This employee already has a pending or approved leave overlapping these dates.' });
     }
 
-    const ins = await query(
-      `INSERT INTO public.leave_requests
-        (id, company_id, employee_id, leave_type, is_emergency, start_date, end_date, total_days, reason, evidence_file_id, status)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending') RETURNING *`,
-      [
-        crypto.randomUUID(),
-        req.access.companyId,
-        empId,
-        isEmergency ? 'emergency' : leaveType,
-        Boolean(isEmergency),
-        startDate,
-        endDate,
-        calcDays,
-        reason || null,
-        evidenceFileId || null,
-      ]
-    );
-    res.json({ success: true, request: ins.rows[0] });
+    const created = await withTransaction(async (client) => {
+      const year = new Date(startDate).getFullYear();
+      if (isEmergency || leaveType === 'annual') {
+        const bal = await ensureAnnualBalance(client, req.access.companyId, empId, year);
+        await client.query(
+          'UPDATE public.employee_leave_balances SET pending_days = pending_days + $1, updated_at = NOW() WHERE id = $2',
+          [calcDays, bal.id]
+        );
+      }
+      const ins = await client.query(
+        `INSERT INTO public.leave_requests
+          (id, company_id, employee_id, leave_type, is_emergency, start_date, end_date, total_days, reason, evidence_file_id, status)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'pending') RETURNING *`,
+        [
+          crypto.randomUUID(),
+          req.access.companyId,
+          empId,
+          isEmergency ? 'emergency' : leaveType,
+          Boolean(isEmergency),
+          startDate,
+          endDate,
+          calcDays,
+          reason || null,
+          evidenceFileId || null,
+        ]
+      );
+      return ins.rows[0];
+    });
+
+    const empName = await getEmployeeDisplayName(req.access.companyId, empId);
+    await notifyCompanyAdmins(req.access.companyId, {
+      type: 'leave',
+      title: isEmergency ? `Emergency Leave Request — ${empName}` : `New Leave Request — ${empName}`,
+      message: `${empName} (${empId}) requested ${calcDays} day(s) of ${isEmergency ? 'emergency' : leaveType} leave (${startDate} to ${endDate}).`,
+      link: '/dashboard/approvals?tab=leave',
+    });
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'leave_request',
+      entityId: created.id,
+      action: 'LEAVE_SUBMITTED',
+      newValue: { employeeId: empId, leaveType: created.leave_type, startDate, endDate, totalDays: calcDays },
+      reason: reason || null,
+    });
+
+    res.json({ success: true, request: created });
   })
 );
 
@@ -506,6 +620,14 @@ leaveRouter.post(
       }
 
       if (decision === 'rejected') {
+        if (lr.status === 'pending' && (lr.is_emergency || lr.leave_type === 'annual')) {
+          await client.query(
+            `UPDATE public.employee_leave_balances
+                SET pending_days = GREATEST(0, pending_days - $1), updated_at = NOW()
+              WHERE company_id = $2 AND employee_id = $3 AND year = $4 AND leave_type = 'annual'`,
+            [lr.total_days, lr.company_id, lr.employee_id, year]
+          );
+        }
         const upd = await client.query(
           "UPDATE public.leave_requests SET status = 'rejected', reviewed_by = $1, reviewed_at = NOW(), review_note = $2, updated_at = NOW() WHERE id = $3 RETURNING *",
           [req.auth.userId, note || null, lr.id]
@@ -540,9 +662,11 @@ leaveRouter.post(
 
         await client.query(
           `UPDATE public.employee_leave_balances
-              SET taken_days = taken_days + $1, updated_at = NOW()
-            WHERE id = $2`,
-          [annualDeducted, bal.id]
+              SET taken_days = taken_days + $1,
+                  pending_days = GREATEST(0, pending_days - $2),
+                  updated_at = NOW()
+            WHERE id = $3`,
+          [annualDeducted, lr.total_days, bal.id]
         );
       }
 
@@ -564,21 +688,29 @@ leaveRouter.post(
 
     if (result.error) return res.json({ success: false, message: result.error });
 
+    const reqRow = result.request;
+    await notifyEmployeeUser(req.access.companyId, reqRow.employee_id, {
+      type: 'leave',
+      title: `Leave ${reqRow.status.charAt(0).toUpperCase() + reqRow.status.slice(1)}`,
+      message: `Your ${reqRow.leave_type} leave (${String(reqRow.start_date).slice(0, 10)} → ${String(reqRow.end_date).slice(0, 10)}) was ${reqRow.status}.${note ? ` Note: ${note}` : ''}`,
+      link: '/dashboard/leave',
+    });
+
     await logAudit({
       companyId: req.access.companyId,
       actorUserId: req.auth.userId,
       actorRole: req.access.role,
       entityType: 'leave_request',
-      entityId: result.request.id,
-      action: `LEAVE_${result.request.status.toUpperCase()}`,
+      entityId: reqRow.id,
+      action: `LEAVE_${reqRow.status.toUpperCase()}`,
       newValue: {
-        annualDeducted: result.request.annual_deducted_days,
-        excessDays: result.request.excess_days,
-        excessTreatment: result.request.excess_treatment,
+        annualDeducted: reqRow.annual_deducted_days,
+        excessDays: reqRow.excess_days,
+        excessTreatment: reqRow.excess_treatment,
       },
       reason: note || null,
     });
 
-    res.json({ success: true, request: result.request });
+    res.json({ success: true, request: reqRow });
   })
 );

@@ -7,6 +7,18 @@ import { requireAuth, requireMfa } from '../../middleware/auth.js';
 export const onboardingRouter = Router();
 onboardingRouter.use(requireAuth, requireMfa);
 
+const ALLOWED_PLATFORMS = new Set(['instagram', 'facebook', 'youtube', 'linkedin', 'x']);
+
+function parseEmployeeCount(val) {
+  if (val == null || val === '') return 1;
+  const s = String(val).trim();
+  const rangeMap = { '1-10': 10, '11-50': 50, '51-200': 200, '201-500': 500, '500+': 500 };
+  if (rangeMap[s] != null) return rangeMap[s];
+  const digits = s.replace(/[^0-9]/g, '');
+  const n = Number(digits);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 1;
+}
+
 async function getOnboardingState(userId) {
   const [sessionRes, profileRes, memberRes] = await Promise.all([
     query('SELECT * FROM public.onboarding_sessions WHERE user_id = $1 LIMIT 1', [userId]),
@@ -37,7 +49,7 @@ async function getOnboardingState(userId) {
   return {
     success: true,
     isOnboarded: Boolean(profile?.is_onboarded),
-    currentStep: session?.current_step || (company ? 'personal-details' : 'company'),
+    currentStep: session?.current_step || (company ? 'personal_details' : 'company_details'),
     status: session?.status || (profile?.is_onboarded ? 'completed' : 'in_progress'),
     company: company
       ? {
@@ -79,9 +91,13 @@ onboardingRouter.post(
   '/company',
   asyncHandler(async (req, res) => {
     const { name, legalName, sector, mobile, foundedDate } = req.body || {};
-    if (!String(name || '').trim()) {
+    const cleanName = String(name || '').trim();
+    if (!cleanName) {
       return res.json({ success: false, message: 'Company name is required.' });
     }
+    const cleanLegal = String(legalName || cleanName).trim();
+    const cleanSector = String(sector || 'Technology').trim() || 'Technology';
+    const cleanMobile = String(mobile || '').trim();
 
     await withTransaction(async (client) => {
       const existing = await client.query(
@@ -97,16 +113,17 @@ onboardingRouter.post(
            VALUES ($1, $2, $3, $4, $5, $6)`,
           [
             companyId,
-            String(name).trim(),
-            legalName ? String(legalName).trim() : String(name).trim(),
-            sector ? String(sector).trim() : null,
-            mobile ? String(mobile).trim() : null,
+            cleanName,
+            cleanLegal,
+            cleanSector,
+            cleanMobile,
             foundedDate || null,
           ]
         );
+        // Must match company_memberships_role_check: administrator | manager | member
         await client.query(
           `INSERT INTO public.company_memberships (id, company_id, user_id, role)
-           VALUES ($1, $2, $3, 'owner')`,
+           VALUES ($1, $2, $3, 'administrator')`,
           [crypto.randomUUID(), companyId, req.auth.userId]
         );
       } else {
@@ -114,21 +131,15 @@ onboardingRouter.post(
           `UPDATE public.companies
               SET name = $1, legal_name = $2, sector = $3, mobile = $4, founded_date = $5, updated_at = NOW()
             WHERE id = $6`,
-          [
-            String(name).trim(),
-            legalName ? String(legalName).trim() : String(name).trim(),
-            sector ? String(sector).trim() : null,
-            mobile ? String(mobile).trim() : null,
-            foundedDate || null,
-            companyId,
-          ]
+          [cleanName, cleanLegal, cleanSector, cleanMobile, foundedDate || null, companyId]
         );
       }
 
+      // Must match onboarding_sessions_current_step_check (underscores!)
       await client.query(
         `INSERT INTO public.onboarding_sessions (user_id, company_id, current_step, status)
-         VALUES ($1, $2, 'personal-details', 'in_progress')
-         ON CONFLICT (user_id) DO UPDATE SET company_id = $2, current_step = 'personal-details', updated_at = NOW()`,
+         VALUES ($1, $2, 'personal_details', 'in_progress')
+         ON CONFLICT (user_id) DO UPDATE SET company_id = $2, current_step = 'personal_details', updated_at = NOW()`,
         [req.auth.userId, companyId]
       );
     });
@@ -181,10 +192,11 @@ onboardingRouter.post(
 onboardingRouter.post(
   '/employees',
   asyncHandler(async (req, res) => {
-    const employeeCount = req.body?.employeeCount ?? req.body?.count;
-    if (!employeeCount) {
+    const rawCount = req.body?.employeeCount ?? req.body?.count;
+    if (rawCount == null || rawCount === '') {
       return res.json({ success: false, message: 'Employee count is required.' });
     }
+    const numericCount = parseEmployeeCount(rawCount);
     const mem = await query('SELECT company_id FROM public.company_memberships WHERE user_id = $1 LIMIT 1', [
       req.auth.userId,
     ]);
@@ -192,11 +204,11 @@ onboardingRouter.post(
       return res.json({ success: false, message: 'Please complete company details first.' });
     }
     await query('UPDATE public.companies SET employee_count = $1, updated_at = NOW() WHERE id = $2', [
-      String(employeeCount),
+      numericCount,
       mem.rows[0].company_id,
     ]);
     await query(
-      "UPDATE public.onboarding_sessions SET current_step = 'social-media', updated_at = NOW() WHERE user_id = $1",
+      "UPDATE public.onboarding_sessions SET current_step = 'social_media', updated_at = NOW() WHERE user_id = $1",
       [req.auth.userId]
     );
     res.json(await getOnboardingState(req.auth.userId));
@@ -218,16 +230,18 @@ onboardingRouter.post(
       await client.query('DELETE FROM public.company_social_links WHERE company_id = $1', [companyId]);
       for (const link of links) {
         const url = String(link?.profileUrl || link?.url || '').trim();
-        const platform = String(link?.platform || '').trim().toLowerCase();
-        if (!url || !platform) continue;
+        let platform = String(link?.platform || '').trim().toLowerCase();
+        if (platform === 'twitter') platform = 'x';
+        if (!url || !ALLOWED_PLATFORMS.has(platform)) continue;
         await client.query(
           `INSERT INTO public.company_social_links (id, company_id, platform, profile_url)
-           VALUES ($1, $2, $3, $4)`,
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT (company_id, platform) DO UPDATE SET profile_url = EXCLUDED.profile_url, updated_at = NOW()`,
           [crypto.randomUUID(), companyId, platform, url]
         );
       }
       await client.query(
-        "UPDATE public.onboarding_sessions SET current_step = 'upload-profile-pic', updated_at = NOW() WHERE user_id = $1",
+        "UPDATE public.onboarding_sessions SET current_step = 'profile_pictures', updated_at = NOW() WHERE user_id = $1",
         [req.auth.userId]
       );
     });

@@ -181,7 +181,13 @@ authPublicRouter.post(
     }
 
     const user = await findUserById(link.user_id);
-    if (!user || !(await comparePassword(password, user.password_hash))) {
+    if (!user || !user.active) {
+      return res.json({ success: false, message: 'Invalid email or password.' });
+    }
+    if (user.banned_until && new Date(user.banned_until).getTime() > Date.now()) {
+      return res.json({ success: false, message: 'This account is temporarily suspended.' });
+    }
+    if (!(await comparePassword(password, user.password_hash))) {
       return res.json({ success: false, message: 'Invalid email or password.' });
     }
 
@@ -329,7 +335,7 @@ authPublicRouter.post(
 
     const tokenRes = await query(
       `SELECT id, user_id, session_id, expires_at, revoked_at, mfa_verified
-         FROM auth.refresh_tokens
+         FROM public.app_refresh_tokens
         WHERE token_hash = $1 LIMIT 1`,
       [hashToken(raw)]
     );
@@ -351,7 +357,7 @@ authPublicRouter.post(
     }
 
     // Rotate refresh token
-    await query('UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE id = $1', [rt.id]);
+    await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE id = $1', [rt.id]);
     await query('UPDATE public.user_sessions SET last_active = NOW() WHERE id = $1', [rt.session_id]);
 
     const user = await findUserById(rt.user_id);
@@ -362,7 +368,7 @@ authPublicRouter.post(
     const nextRefresh = newRefreshToken();
     const expiresAt = new Date(Date.now() + env.jwt.refreshTokenDays * 86400 * 1000);
     await query(
-      `INSERT INTO auth.refresh_tokens (user_id, session_id, token_hash, expires_at, mfa_verified)
+      `INSERT INTO public.app_refresh_tokens (user_id, session_id, token_hash, expires_at, mfa_verified)
        VALUES ($1, $2, $3, $4, $5)`,
       [rt.user_id, rt.session_id, hashToken(nextRefresh), expiresAt, Boolean(rt.mfa_verified)]
     );
@@ -560,7 +566,7 @@ authResourceRouter.post(
         req.auth.userId,
       ]);
       await query(
-        'UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE session_id = $1 AND revoked_at IS NULL',
+        'UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE session_id = $1 AND revoked_at IS NULL',
         [req.auth.sessionId]
       );
     }

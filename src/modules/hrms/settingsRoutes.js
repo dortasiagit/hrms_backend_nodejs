@@ -130,6 +130,21 @@ settingsRouter.put(
   })
 );
 
+const DECIMAL_COORD_REGEX = /^-?\d+(\.\d+)?$/;
+
+function parseCoord(val, min, max, label) {
+  if (val === undefined || val === null || String(val).trim() === '') return { value: null };
+  const s = String(val).trim();
+  if (!DECIMAL_COORD_REGEX.test(s)) {
+    return { error: `${label} must be a decimal number only (no letters or symbols).` };
+  }
+  const n = Number(s);
+  if (!Number.isFinite(n) || n < min || n > max) {
+    return { error: `${label} must be a valid number between ${min} and ${max}.` };
+  }
+  return { value: Number(n.toFixed(6)) };
+}
+
 // --- Company Locations ---
 settingsRouter.get(
   '/locations',
@@ -152,6 +167,11 @@ settingsRouter.post(
   asyncHandler(async (req, res) => {
     const b = req.body || {};
     if (!String(b.name || '').trim()) return res.json({ success: false, message: 'Location name is required.' });
+    const lat = parseCoord(b.latitude, -90, 90, 'Latitude');
+    if (lat.error) return res.json({ success: false, message: lat.error });
+    const lng = parseCoord(b.longitude, -180, 180, 'Longitude');
+    if (lng.error) return res.json({ success: false, message: lng.error });
+
     const ins = await query(
       `INSERT INTO public.company_locations
         (id, company_id, name, address, city, country, latitude, longitude, place_id, is_hq, created_by)
@@ -163,8 +183,8 @@ settingsRouter.post(
         b.address || '',
         b.city || '',
         b.country || '',
-        b.latitude != null ? Number(b.latitude) : null,
-        b.longitude != null ? Number(b.longitude) : null,
+        lat.value,
+        lng.value,
         b.placeId || null,
         Boolean(b.isHq),
         req.auth.userId,
@@ -179,30 +199,40 @@ settingsRouter.put(
   requireAdmin,
   asyncHandler(async (req, res) => {
     const b = req.body || {};
+    const hasLat = b.latitude !== undefined;
+    const hasLng = b.longitude !== undefined;
+    const lat = hasLat ? parseCoord(b.latitude, -90, 90, 'Latitude') : { value: null };
+    if (lat.error) return res.json({ success: false, message: lat.error });
+    const lng = hasLng ? parseCoord(b.longitude, -180, 180, 'Longitude') : { value: null };
+    if (lng.error) return res.json({ success: false, message: lng.error });
+
     const upd = await query(
       `UPDATE public.company_locations
           SET name = COALESCE($1, name),
               address = COALESCE($2, address),
               city = COALESCE($3, city),
               country = COALESCE($4, country),
-              latitude = COALESCE($5, latitude),
-              longitude = COALESCE($6, longitude),
+              latitude = CASE WHEN $10 THEN $5 ELSE latitude END,
+              longitude = CASE WHEN $11 THEN $6 ELSE longitude END,
               is_hq = COALESCE($7, is_hq),
               updated_at = NOW()
         WHERE id = $8 AND company_id = $9
         RETURNING *`,
       [
-        b.name || null,
+        b.name != null && String(b.name).trim() ? String(b.name).trim() : null,
         b.address !== undefined ? b.address : null,
         b.city !== undefined ? b.city : null,
         b.country !== undefined ? b.country : null,
-        b.latitude != null ? Number(b.latitude) : null,
-        b.longitude != null ? Number(b.longitude) : null,
+        lat.value,
+        lng.value,
         b.isHq !== undefined ? Boolean(b.isHq) : null,
         req.params.id,
         req.company.companyId,
+        hasLat,
+        hasLng,
       ]
     );
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Location not found.' });
     res.json({ success: true, location: upd.rows[0] });
   })
 );

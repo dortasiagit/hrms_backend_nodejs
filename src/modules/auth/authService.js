@@ -143,7 +143,7 @@ export async function openSessionAndIssueTokens(user, clientInfo, mfaVerified) {
   const refreshToken = newRefreshToken();
   const refreshExpires = new Date(Date.now() + env.jwt.refreshTokenDays * 86400 * 1000);
   await query(
-    `INSERT INTO auth.refresh_tokens (user_id, session_id, token_hash, expires_at, mfa_verified)
+    `INSERT INTO public.app_refresh_tokens (user_id, session_id, token_hash, expires_at, mfa_verified)
      VALUES ($1, $2, $3, $4, $5)`,
     [user.id, sessionId, hashToken(refreshToken), refreshExpires, Boolean(mfaVerified)]
   );
@@ -334,7 +334,7 @@ export async function verifyGoogleAccessToken(accessToken) {
 
 export async function promoteSessionMfa(userId, sessionId, email, eventLabel = '2fa_verified') {
   await query(
-    'UPDATE auth.refresh_tokens SET mfa_verified = TRUE WHERE session_id = $1 AND user_id = $2',
+    'UPDATE public.app_refresh_tokens SET mfa_verified = TRUE WHERE session_id = $1 AND user_id = $2',
     [sessionId, userId]
   );
   const accessToken = await issueAccessToken({
@@ -346,7 +346,7 @@ export async function promoteSessionMfa(userId, sessionId, email, eventLabel = '
   const refreshToken = newRefreshToken();
   const refreshExpires = new Date(Date.now() + env.jwt.refreshTokenDays * 86400 * 1000);
   await query(
-    `INSERT INTO auth.refresh_tokens (user_id, session_id, token_hash, expires_at, mfa_verified)
+    `INSERT INTO public.app_refresh_tokens (user_id, session_id, token_hash, expires_at, mfa_verified)
      VALUES ($1, $2, $3, $4, TRUE)`,
     [userId, sessionId, hashToken(refreshToken), refreshExpires]
   );

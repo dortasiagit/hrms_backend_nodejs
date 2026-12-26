@@ -6,6 +6,7 @@ import { query } from '../../db/pool.js';
 import { env } from '../../config/env.js';
 import { asyncHandler } from '../../middleware/errors.js';
 import { requireAuth, requireMfa, requireCompany, requireAdmin } from '../../middleware/auth.js';
+import { attachAccessContext, requireHrAdmin } from '../v2/rbac.js';
 import {
   saveStorageFile,
   readStorageFile,
@@ -167,7 +168,7 @@ employeeAlertsRouter.post(
 
 // --- Support Tickets (backed by support_logs + in-memory ticket store fallback) ---
 export const supportRouter = Router();
-supportRouter.use(requireAuth, requireMfa, requireCompany);
+supportRouter.use(requireAuth, requireMfa, attachAccessContext);
 
 function sanitizeRichText(html) {
   return sanitizeHtml(String(html || ''), {
@@ -183,15 +184,25 @@ function sanitizeRichText(html) {
 supportRouter.get(
   '/tickets',
   asyncHandler(async (req, res) => {
-    const rows = await query(
-      `SELECT DISTINCT ON (ticket_reference)
-              ticket_reference AS reference, event_type AS status, actor_name AS "createdBy",
-              actor_email AS "createdByEmail", summary AS title, details, created_at AS "createdAt"
-         FROM public.support_logs
-        WHERE company_id = $1
-        ORDER BY ticket_reference, created_at ASC`,
-      [req.company.companyId]
-    );
+    const rows = req.access.isAdmin
+      ? await query(
+          `SELECT DISTINCT ON (ticket_reference)
+                  ticket_reference AS reference, event_type AS status, actor_name AS "createdBy",
+                  actor_email AS "createdByEmail", summary AS title, details, created_at AS "createdAt"
+             FROM public.support_logs
+            WHERE company_id = $1
+            ORDER BY ticket_reference, created_at ASC`,
+          [req.access.companyId]
+        )
+      : await query(
+          `SELECT DISTINCT ON (ticket_reference)
+                  ticket_reference AS reference, event_type AS status, actor_name AS "createdBy",
+                  actor_email AS "createdByEmail", summary AS title, details, created_at AS "createdAt"
+             FROM public.support_logs
+            WHERE company_id = $1 AND event_type = 'TICKET_CREATED' AND actor_id = $2
+            ORDER BY ticket_reference, created_at ASC`,
+          [req.access.companyId, req.auth.userId]
+        );
     const tickets = rows.rows.map((r) => ({
       reference: r.reference,
       title: r.title,
@@ -209,6 +220,7 @@ supportRouter.get(
 
 supportRouter.get(
   '/logs',
+  requireHrAdmin,
   asyncHandler(async (req, res) => {
     const rows = await query(
       `SELECT id, ticket_reference AS reference, event_type AS "eventType",
@@ -217,7 +229,7 @@ supportRouter.get(
          FROM public.support_logs
         WHERE company_id = $1
         ORDER BY created_at DESC LIMIT 200`,
-      [req.company.companyId]
+      [req.access.companyId]
     );
     res.json({ success: true, logs: rows.rows });
   })
@@ -225,10 +237,11 @@ supportRouter.get(
 
 supportRouter.get(
   '/tickets/assignees',
+  requireHrAdmin,
   asyncHandler(async (req, res) => {
     const rows = await query(
       'SELECT id, name, email, role FROM public.employee_roster WHERE company_id = $1 ORDER BY name ASC',
-      [req.company.companyId]
+      [req.access.companyId]
     );
     res.json({ success: true, assignees: rows.rows });
   })
@@ -239,10 +252,13 @@ supportRouter.get(
   asyncHandler(async (req, res) => {
     const rows = await query(
       `SELECT * FROM public.support_logs WHERE company_id = $1 AND ticket_reference = $2 ORDER BY created_at ASC`,
-      [req.company.companyId, req.params.reference]
+      [req.access.companyId, req.params.reference]
     );
     if (rows.rows.length === 0) return res.json({ success: false, message: 'Ticket not found.' });
     const first = rows.rows[0];
+    if (!req.access.isAdmin && String(first.actor_id) !== String(req.auth.userId)) {
+      return res.status(403).json({ success: false, message: 'Not authorised to view this ticket.' });
+    }
     res.json({
       success: true,
       ticket: {
@@ -271,9 +287,17 @@ supportRouter.get(
 supportRouter.get(
   '/tickets/:reference/logs',
   asyncHandler(async (req, res) => {
+    const ownerRes = await query(
+      `SELECT actor_id FROM public.support_logs WHERE company_id = $1 AND ticket_reference = $2 ORDER BY created_at ASC LIMIT 1`,
+      [req.access.companyId, req.params.reference]
+    );
+    if (ownerRes.rows.length === 0) return res.json({ success: true, logs: [] });
+    if (!req.access.isAdmin && String(ownerRes.rows[0].actor_id) !== String(req.auth.userId)) {
+      return res.status(403).json({ success: false, message: 'Not authorised to view this ticket.' });
+    }
     const rows = await query(
       `SELECT * FROM public.support_logs WHERE company_id = $1 AND ticket_reference = $2 ORDER BY created_at DESC`,
-      [req.company.companyId, req.params.reference]
+      [req.access.companyId, req.params.reference]
     );
     res.json({ success: true, logs: rows.rows });
   })
@@ -299,7 +323,7 @@ supportRouter.post(
        VALUES ($1,$2,$3,'TICKET_CREATED',$4,$5,$6,$7,$8::jsonb)`,
       [
         crypto.randomUUID(),
-        req.company.companyId,
+        req.access.companyId,
         ref,
         req.auth.userId,
         b.actorName || req.auth.email,
@@ -314,6 +338,7 @@ supportRouter.post(
 
 supportRouter.put(
   '/tickets/:reference',
+  requireHrAdmin,
   asyncHandler(async (req, res) => {
     const b = req.body || {};
     await query(
@@ -322,7 +347,7 @@ supportRouter.put(
        VALUES ($1,$2,$3,'TICKET_UPDATED',$4,$5,$6,$7,$8::jsonb)`,
       [
         crypto.randomUUID(),
-        req.company.companyId,
+        req.access.companyId,
         req.params.reference,
         req.auth.userId,
         req.auth.email,
@@ -340,13 +365,21 @@ supportRouter.post(
   asyncHandler(async (req, res) => {
     const text = String(req.body?.remark || req.body?.message || '').trim();
     if (!text) return res.json({ success: false, message: 'Remark cannot be empty.' });
+    const ownerRes = await query(
+      `SELECT actor_id FROM public.support_logs WHERE company_id = $1 AND ticket_reference = $2 ORDER BY created_at ASC LIMIT 1`,
+      [req.access.companyId, req.params.reference]
+    );
+    if (ownerRes.rows.length === 0) return res.json({ success: false, message: 'Ticket not found.' });
+    if (!req.access.isAdmin && String(ownerRes.rows[0].actor_id) !== String(req.auth.userId)) {
+      return res.status(403).json({ success: false, message: 'Not authorised to update this ticket.' });
+    }
     await query(
       `INSERT INTO public.support_logs
         (id, company_id, ticket_reference, event_type, actor_id, actor_name, actor_email, summary, details)
        VALUES ($1,$2,$3,'REMARK_ADDED',$4,$5,$6,$7,$8::jsonb)`,
       [
         crypto.randomUUID(),
-        req.company.companyId,
+        req.access.companyId,
         req.params.reference,
         req.auth.userId,
         req.auth.email,
@@ -361,10 +394,10 @@ supportRouter.post(
 
 supportRouter.delete(
   '/tickets/:reference',
-  requireAdmin,
+  requireHrAdmin,
   asyncHandler(async (req, res) => {
     await query('DELETE FROM public.support_logs WHERE company_id = $1 AND ticket_reference = $2', [
-      req.company.companyId,
+      req.access.companyId,
       req.params.reference,
     ]);
     res.json({ success: true });

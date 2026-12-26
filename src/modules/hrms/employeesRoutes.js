@@ -81,7 +81,7 @@ employeesRouter.get(
   '/',
   asyncHandler(async (req, res) => {
     const companyId = req.company.companyId;
-    const [adminRow, rosterRes] = await Promise.all([
+    const [adminRow, rosterRes, loginsRes, sitesRes, membersRes] = await Promise.all([
       getAdminEmployeeRow(companyId, req.company.companyName),
       query('SELECT * FROM public.employee_roster WHERE company_id = $1 ORDER BY position ASC, created_at ASC', [
         companyId,
@@ -90,13 +90,122 @@ employeesRouter.get(
           companyId,
         ])
       ),
+      query('SELECT employee_id, login_role, blocked FROM public.employee_logins WHERE company_id = $1', [
+        companyId,
+      ]).catch(() => ({ rows: [] })),
+      query(
+        `SELECT s.id, l.name, s.attendance_mode AS mode, s.radius_m AS "radiusM",
+                l.latitude, l.longitude
+           FROM public.attendance_sites s
+           JOIN public.company_locations l ON l.id = s.location_id
+          WHERE s.company_id = $1
+          ORDER BY l.is_hq DESC, l.name ASC`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT m.employee_id, s.id AS site_id, l.name AS site_name,
+                s.attendance_mode AS mode, s.radius_m AS "radiusM"
+           FROM public.attendance_site_members m
+           JOIN public.attendance_sites s ON s.id = m.site_id
+           JOIN public.company_locations l ON l.id = s.location_id
+          WHERE m.company_id = $1
+          ORDER BY l.is_hq DESC, l.name ASC`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
     ]);
-    const list = [];
-    if (adminRow) list.push(adminRow);
-    for (const r of rosterRes.rows) {
-      list.push(mapRosterRow(r));
+
+    const loginMap = new Map(loginsRes.rows.map((l) => [l.employee_id, l]));
+    const siteMap = new Map();
+    for (const row of membersRes.rows) {
+      if (!siteMap.has(row.employee_id)) siteMap.set(row.employee_id, []);
+      siteMap.get(row.employee_id).push({
+        id: row.site_id,
+        name: row.site_name,
+        mode: row.mode || 'GPS',
+        radiusM: Number(row.radiusM || 25),
+      });
     }
-    res.json({ success: true, employees: list, isAdmin: req.company.isAdmin });
+
+    const attachSites = (emp) => {
+      const assignedSites = siteMap.get(emp.id) || [];
+      return {
+        ...emp,
+        assignedSites,
+        assignedSiteIds: assignedSites.map((s) => s.id),
+      };
+    };
+
+    const list = [];
+    if (adminRow) {
+      list.push(attachSites({ ...adminRow, hasLogin: true, loginBlocked: false, loginRole: 'Super Admin' }));
+    }
+    for (const r of rosterRes.rows) {
+      const login = loginMap.get(r.id);
+      list.push(
+        attachSites({
+          ...mapRosterRow(r),
+          hasLogin: Boolean(login),
+          loginBlocked: Boolean(login?.blocked),
+          loginRole: login?.login_role || null,
+        })
+      );
+    }
+    res.json({ success: true, employees: list, sites: sitesRes.rows, isAdmin: req.company.isAdmin });
+  })
+);
+
+employeesRouter.put(
+  '/:employeeId/sites',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const companyId = req.company.companyId;
+    const empId = req.params.employeeId;
+    const rawIds = Array.isArray(req.body?.siteIds) ? req.body.siteIds : [];
+    const uniqueIds = [...new Set(rawIds.map((id) => String(id)).filter(Boolean))];
+
+    // Verify all requested siteIds belong to this company
+    let validSites = [];
+    if (uniqueIds.length > 0) {
+      const siteCheck = await query(
+        `SELECT s.id, l.name
+           FROM public.attendance_sites s
+           JOIN public.company_locations l ON l.id = s.location_id
+          WHERE s.company_id = $1 AND s.id = ANY($2::uuid[])`,
+        [companyId, uniqueIds]
+      ).catch(() =>
+        query(
+          `SELECT s.id, l.name
+             FROM public.attendance_sites s
+             JOIN public.company_locations l ON l.id = s.location_id
+            WHERE s.company_id = $1 AND s.id::text = ANY($2::text[])`,
+          [companyId, uniqueIds]
+        )
+      );
+      validSites = siteCheck.rows;
+    }
+
+    await withTransaction(async (client) => {
+      await client.query(
+        'DELETE FROM public.attendance_site_members WHERE company_id = $1 AND employee_id = $2',
+        [companyId, empId]
+      );
+      for (const s of validSites) {
+        await client.query(
+          `INSERT INTO public.attendance_site_members (site_id, company_id, employee_id, assigned_by)
+           VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING`,
+          [s.id, companyId, empId, req.auth.userId]
+        );
+      }
+      if (empId !== 'EMP-001') {
+        const primarySiteLabel = validSites.map((s) => s.name).join(', ') || '';
+        await client.query(
+          'UPDATE public.employee_roster SET site = $1, updated_at = NOW() WHERE company_id = $2 AND id = $3',
+          [primarySiteLabel, companyId, empId]
+        );
+      }
+    });
+
+    res.json({ success: true, assignedSites: validSites });
   })
 );
 

@@ -35,16 +35,34 @@ passkeyPublicRouter.post(
 
     if (email) {
       const user = await findUserByEmail(email);
-      if (user) {
-        userId = user.id;
-        const pkRes = await query(
-          'SELECT credential_id, transports FROM public.user_passkeys WHERE user_id = $1',
-          [user.id]
-        );
-        allowCredentials = pkRes.rows.map((p) => ({
-          id: p.credential_id,
-          transports: Array.isArray(p.transports) ? p.transports : undefined,
-        }));
+      if (!user) {
+        return res.json({
+          success: false,
+          message: 'No passkey is registered for this email yet. Sign in with Password or Email OTP instead.',
+        });
+      }
+      userId = user.id;
+      const pkRes = await query(
+        'SELECT credential_id, transports FROM public.user_passkeys WHERE user_id = $1',
+        [user.id]
+      );
+      if (pkRes.rows.length === 0) {
+        return res.json({
+          success: false,
+          message: 'No passkey is registered for this account yet. Sign in with Password or Email OTP, then add a passkey in Settings → 2FA & Passkeys.',
+        });
+      }
+      allowCredentials = pkRes.rows.map((p) => ({
+        id: p.credential_id,
+        transports: Array.isArray(p.transports) && p.transports.length > 0 ? p.transports : undefined,
+      }));
+    } else {
+      const anyRes = await query('SELECT COUNT(*)::int AS cnt FROM public.user_passkeys');
+      if ((anyRes.rows[0]?.cnt || 0) === 0) {
+        return res.json({
+          success: false,
+          message: 'No passkeys are registered yet. Sign in with Password or Email OTP, then add a passkey in Settings → 2FA & Passkeys.',
+        });
       }
     }
 
@@ -52,6 +70,7 @@ passkeyPublicRouter.post(
       rpID: env.auth.webauthnRpId,
       userVerification: 'preferred',
       allowCredentials,
+      timeout: 60000,
     });
 
     const key = email || `anon:${options.challenge}`;
@@ -77,20 +96,27 @@ passkeyPublicRouter.post(
     }
     const pk = pkRes.rows[0];
 
-    const verification = await verifyAuthenticationResponse({
-      response: credential,
-      expectedChallenge: entry.challenge,
-      expectedOrigin: env.auth.webauthnOrigins,
-      expectedRPID: env.auth.webauthnRpId,
-      credential: {
-        id: pk.credential_id,
-        publicKey: Buffer.from(pk.public_key, 'base64url'),
-        counter: Number(pk.sign_count || 0),
-        transports: Array.isArray(pk.transports) ? pk.transports : undefined,
-      },
-    });
+    let verification;
+    try {
+      verification = await verifyAuthenticationResponse({
+        response: credential,
+        expectedChallenge: entry.challenge,
+        expectedOrigin: env.auth.webauthnOrigins,
+        expectedRPID: env.auth.webauthnRpId,
+        requireUserVerification: false,
+        credential: {
+          id: pk.credential_id,
+          publicKey: Buffer.from(pk.public_key, 'base64url'),
+          counter: Number(pk.sign_count || 0),
+          transports: Array.isArray(pk.transports) && pk.transports.length > 0 ? pk.transports : undefined,
+        },
+      });
+    } catch (err) {
+      console.warn('[PASSKEY] auth verify failed:', err.message);
+      return res.json({ success: false, message: 'Passkey verification failed. Please try again or use Password/OTP.' });
+    }
 
-    if (!verification.verified) {
+    if (!verification?.verified) {
       return res.json({ success: false, message: 'Passkey verification failed.' });
     }
 
@@ -100,6 +126,9 @@ passkeyPublicRouter.post(
     );
 
     const user = await findUserById(pk.user_id);
+    if (!user || !user.active) {
+      return res.json({ success: false, message: 'Account not found or inactive.' });
+    }
     const result = await openSessionAndIssueTokens(user, getClientInfo(req), true);
     await recordSecurityLog(user.id, 'passkey_login', `Signed in with passkey "${pk.name}".`);
     return res.json(result);
@@ -175,26 +204,36 @@ passkeyResourceRouter.post(
     const credential = req.body?.credential || req.body?.response || req.body;
     const name = String(req.body?.name || 'My Passkey').trim().slice(0, 50);
 
-    const verification = await verifyRegistrationResponse({
-      response: credential,
-      expectedChallenge: entry.challenge,
-      expectedOrigin: env.auth.webauthnOrigins,
-      expectedRPID: env.auth.webauthnRpId,
-    });
+    let verification;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: credential,
+        expectedChallenge: entry.challenge,
+        expectedOrigin: env.auth.webauthnOrigins,
+        expectedRPID: env.auth.webauthnRpId,
+        requireUserVerification: false,
+      });
+    } catch (err) {
+      console.warn('[PASSKEY] registration verify failed:', err.message);
+      return res.json({ success: false, message: 'Passkey registration verification failed. Please try again.' });
+    }
 
-    if (!verification.verified || !verification.registrationInfo) {
+    if (!verification?.verified || !verification.registrationInfo) {
       return res.json({ success: false, message: 'Passkey registration failed.' });
     }
 
     const info = verification.registrationInfo;
     const credId = info.credential.id;
     const pubKey = Buffer.from(info.credential.publicKey).toString('base64url');
-    const transports = credential?.response?.transports || [];
+    const transports = Array.isArray(credential?.response?.transports)
+      ? credential.response.transports.map(String)
+      : [];
 
+    // PostgreSQL column transports is text[] (NOT jsonb!) and status default is 'verified'
     const ins = await query(
       `INSERT INTO public.user_passkeys
         (user_id, credential_id, public_key, name, device_type, sign_count, transports, aaguid, backup_eligible, backup_state, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, 'active')
+       VALUES ($1, $2, $3, $4, $5, $6, $7::text[], $8, $9, $10, 'verified')
        RETURNING id, name, device_type AS "deviceType", created_at AS "createdAt"`,
       [
         req.auth.userId,
@@ -203,7 +242,7 @@ passkeyResourceRouter.post(
         name,
         info.credentialDeviceType || 'multiDevice',
         info.credential.counter || 0,
-        JSON.stringify(transports),
+        transports,
         info.aaguid || null,
         Boolean(info.credentialBackedUp),
         Boolean(info.credentialBackedUp),

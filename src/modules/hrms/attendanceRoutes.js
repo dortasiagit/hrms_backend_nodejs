@@ -72,11 +72,14 @@ attendanceRouter.get(
         latitude: s.latitude,
         longitude: s.longitude,
         radiusM: s.radius_m,
+        mode: s.attendance_mode || 'GPS',
+        gracePeriodMinutes: s.grace_period_minutes ?? 15,
         startTime: s.start_time,
         endTime: s.end_time,
         requiredHours: Number(s.required_hours || 8),
         managerEmployeeId: s.manager_employee_id,
         assignedCount: assignedIds.length,
+        assignedEmployeeIds: assignedIds,
         presentCount: checkedIn.length,
         activeCount: active.length,
       };
@@ -114,16 +117,18 @@ attendanceRouter.get(
   '/sites/config',
   asyncHandler(async (req, res) => {
     const companyId = req.company.companyId;
-    const [locs, configured, roster] = await Promise.all([
+    const [locs, configured, members, roster] = await Promise.all([
       query('SELECT * FROM public.company_locations WHERE company_id = $1 ORDER BY is_hq DESC, name ASC', [companyId]),
       query('SELECT * FROM public.attendance_sites WHERE company_id = $1', [companyId]),
-      query('SELECT id, name, role FROM public.employee_roster WHERE company_id = $1 ORDER BY name ASC', [companyId]),
+      query('SELECT site_id, employee_id FROM public.attendance_site_members WHERE company_id = $1', [companyId]),
+      query('SELECT id, name, role, department FROM public.employee_roster WHERE company_id = $1 ORDER BY name ASC', [companyId]),
     ]);
     res.json({
       success: true,
       locations: locs.rows,
       configuredSites: configured.rows,
-      employees: [{ id: 'EMP-001', name: 'Administrator', role: 'Administrator' }, ...roster.rows],
+      siteMembers: members.rows,
+      employees: [{ id: 'EMP-001', name: 'Administrator', role: 'Administrator', department: 'Executive' }, ...roster.rows],
     });
   })
 );
@@ -140,26 +145,32 @@ attendanceRouter.put(
         await query('DELETE FROM public.attendance_sites WHERE id = $1 AND company_id = $2', [s.id, companyId]);
         continue;
       }
+      const mode = String(s.attendanceMode || s.mode || 'GPS').toUpperCase() === 'MANUAL' ? 'MANUAL' : 'GPS';
+      const grace = s.gracePeriodMinutes != null ? Number(s.gracePeriodMinutes) : 15;
       await query(
         `INSERT INTO public.attendance_sites
-          (id, company_id, location_id, manager_employee_id, radius_m, start_time, end_time, required_hours, created_by)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+          (id, company_id, location_id, manager_employee_id, radius_m, start_time, end_time, required_hours, attendance_mode, grace_period_minutes, created_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
          ON CONFLICT (company_id, location_id) DO UPDATE SET
            manager_employee_id = EXCLUDED.manager_employee_id,
            radius_m = EXCLUDED.radius_m,
            start_time = EXCLUDED.start_time,
            end_time = EXCLUDED.end_time,
            required_hours = EXCLUDED.required_hours,
+           attendance_mode = EXCLUDED.attendance_mode,
+           grace_period_minutes = EXCLUDED.grace_period_minutes,
            updated_at = NOW()`,
         [
           s.id || crypto.randomUUID(),
           companyId,
           s.locationId,
           s.managerEmployeeId || 'EMP-001',
-          Number(s.radiusM || 200),
+          Number(s.radiusM || 25),
           s.startTime || '09:00',
           s.endTime || '18:00',
           Number(s.requiredHours || 8),
+          mode,
+          Number.isFinite(grace) ? grace : 15,
           req.auth.userId,
         ]
       );
@@ -308,12 +319,23 @@ async function handlePunchIn(req, res, source = 'web') {
       const s = siteRes.rows[0];
       siteLabel = s.name;
       requiredHours = Number(s.required_hours || 8);
+      const allowedRadiusM = Number(s.radius_m || 25);
       if (latitude != null && longitude != null && s.latitude != null && s.longitude != null) {
-        const dist = haversineMeters(Number(latitude), Number(longitude), Number(s.latitude), Number(s.longitude));
-        if (s.radius_m && dist > Number(s.radius_m)) {
+        const distanceM = Math.round(
+          haversineMeters(Number(latitude), Number(longitude), Number(s.latitude), Number(s.longitude))
+        );
+        if (distanceM > allowedRadiusM) {
+          const metersToMove = Math.max(1, distanceM - allowedRadiusM);
           return res.json({
             success: false,
-            message: `You are ${Math.round(dist)}m away from ${s.name} (allowed radius: ${s.radius_m}m).`,
+            code: 'OUTSIDE_GEOFENCE',
+            distanceM,
+            allowedRadiusM,
+            metersToMove,
+            siteLatitude: Number(s.latitude),
+            siteLongitude: Number(s.longitude),
+            siteName: s.name,
+            message: `You are ${distanceM}m away from ${s.name}. Move ${metersToMove}m closer (within ${allowedRadiusM}m) to mark attendance.`,
           });
         }
       }

@@ -23,12 +23,14 @@ export const env = {
   appUrl: (process.env.APP_URL || 'http://localhost:4300').replace(/\/+$/, ''),
 
   db: {
+    connectionString: process.env.DATABASE_URL || '',
     host: process.env.DB_HOST || 'localhost',
     port: Number(process.env.DB_PORT || 5432),
     database: process.env.DB_NAME || 'hrms_22_11_2026',
     user: process.env.DB_USER || process.env.USER || 'postgres',
     password: process.env.DB_PASSWORD || undefined,
-    max: Number(process.env.DB_POOL_MAX || 20),
+    ssl: String(process.env.DB_SSL || 'false').toLowerCase() === 'true',
+    max: Number(process.env.DB_POOL_MAX || 5),
   },
 
   jwt: {

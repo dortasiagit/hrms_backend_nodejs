@@ -51,8 +51,10 @@ import {
   intelligenceRouter,
   paynoteRouter,
 } from './modules/v2/payrollExtendedRoutes.js';
+import { frsRouter } from './modules/frs/onboardingMasterRoutes.js';
 
 const app = express();
+app.set('trust proxy', 1);
 
 app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
 app.use(compression());
@@ -140,6 +142,7 @@ app.use('/api/v1/hrms/claims', claimsRouter);
 app.use('/api/v1/hrms/career', careerRouter);
 app.use('/api/v1/hrms/intelligence', intelligenceRouter);
 app.use('/api/v1/hrms/paynote', paynoteRouter);
+app.use('/api/v1/hrms/frs', frsRouter);
 
 app.use((_req, res) => {
   res.status(404).json({ success: false, message: 'Endpoint not found.' });

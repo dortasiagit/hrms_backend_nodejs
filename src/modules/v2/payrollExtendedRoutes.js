@@ -4,6 +4,7 @@ import { query, withTransaction } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/errors.js';
 import { requireAuth, requireMfa } from '../../middleware/auth.js';
 import { attachAccessContext, requireHrAdmin, logAudit } from './rbac.js';
+import { evaluateResidencyDecision, calculateFrsPayrollLine } from '../frs/statutoryRules.js';
 
 // ============================================================================
 // PAYROLL AUTOMATION, OVERRIDES & PARTIAL PAYMENTS (PDF p.12, p.13)
@@ -53,8 +54,16 @@ payrollRouter.get(
       `SELECT id, period_month, payment_status, paid_amount, outstanding_balance,
               payslip_released, payslip_released_at, payslip_file_id,
               CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN basic_salary ELSE NULL END AS basic_salary,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN normal_hours ELSE NULL END AS normal_hours,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN ot_hours ELSE NULL END AS ot_hours,
               CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN ot_pay ELSE NULL END AS ot_pay,
               CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN allowances ELSE NULL END AS allowances,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN reimbursements ELSE NULL END AS reimbursements,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN gross_earnings ELSE NULL END AS gross_earnings,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN unpaid_leave_days ELSE NULL END AS unpaid_leave_days,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN unpaid_leave_deduction ELSE NULL END AS unpaid_leave_deduction,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN employee_cpf ELSE NULL END AS employee_cpf,
+              CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN shg_deduction ELSE NULL END AS shg_deduction,
               CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN employee_deductions ELSE NULL END AS employee_deductions,
               CASE WHEN payment_status = 'paid' AND payslip_released = TRUE THEN net_payable ELSE NULL END AS net_payable
          FROM public.payroll_items
@@ -88,9 +97,17 @@ payrollRouter.post(
       const run = runUp.rows[0];
       if (run.status === 'locked') return { error: 'Payroll run for this period is locked.' };
 
-      const [roster, details, timesheets, unpaidLeaves, approvedClaims] = await Promise.all([
+      const periodEndObj = new Date(Number(period.slice(0, 4)), Number(period.slice(5, 7)), 0);
+      const periodEnd = `${period}-${String(periodEndObj.getDate()).padStart(2, '0')}`;
+
+      const [roster, details, revisions, allowances, deductions, resHist, rateTables, timesheets, unpaidLeaves, approvedClaims] = await Promise.all([
         client.query('SELECT id FROM public.employee_roster WHERE company_id = $1', [companyId]),
-        client.query('SELECT employee_id, basic_salary FROM public.employee_details WHERE company_id = $1', [companyId]),
+        client.query('SELECT employee_id, basic_salary, residency_status, date_of_birth, pr_effective_date, work_pass_type, cpf_arrangement, fwl_applicability, fwl_rate_value FROM public.employee_details WHERE company_id = $1', [companyId]),
+        client.query('SELECT employee_id, effective_date, new_salary FROM public.employee_salary_revisions WHERE company_id = $1 AND effective_date <= $2 ORDER BY effective_date DESC', [companyId, periodEnd]),
+        client.query("SELECT employee_id, amount FROM public.employee_allowances WHERE company_id = $1 AND is_active = TRUE AND (effective_from IS NULL OR effective_from <= $2::date)", [companyId, periodEnd]),
+        client.query("SELECT employee_id, amount FROM public.employee_deductions WHERE company_id = $1 AND is_active = TRUE AND (effective_from IS NULL OR effective_from <= $2::date)", [companyId, periodEnd]),
+        client.query('SELECT * FROM public.employee_residency_history WHERE company_id = $1 AND effective_from <= $2::date ORDER BY effective_from DESC', [companyId, periodEnd]),
+        client.query('SELECT * FROM public.statutory_rate_tables WHERE company_id = $1 AND is_active = TRUE', [companyId]),
         client.query('SELECT * FROM public.monthly_timesheets WHERE company_id = $1 AND period_month = $2', [companyId, period]),
         client.query(
           `SELECT employee_id, COALESCE(SUM(excess_days), 0)::numeric AS days
@@ -109,7 +126,7 @@ payrollRouter.post(
         ),
       ]);
 
-      const salMap = new Map(details.rows.map((d) => [d.employee_id, Number(String(d.basic_salary || 0).replace(/[^0-9.]/g, ''))]));
+      const detMap = new Map(details.rows.map((d) => [d.employee_id, d]));
       const tsMap = new Map(timesheets.rows.map((t) => [t.employee_id, t]));
       const ulMap = new Map(unpaidLeaves.rows.map((u) => [u.employee_id, Number(u.days)]));
       const clMap = new Map(approvedClaims.rows.map((c) => [c.employee_id, Number(c.amt)]));
@@ -118,7 +135,33 @@ payrollRouter.post(
       const items = [];
 
       for (const empId of empIds) {
-        const basic = salMap.get(empId) || 0;
+        const det = detMap.get(empId) || {};
+        // AC-06: Pick latest salary revision effective on or before periodEnd
+        const rev = revisions.rows.find((r) => r.employee_id === empId);
+        const basic = Number(String((rev ? rev.new_salary : det.basic_salary) || 0).replace(/[^0-9.]/g, ''));
+        const salaryVersionDate = rev?.effective_date || null;
+
+        const empAllow = allowances.rows
+          .filter((a) => a.employee_id === empId)
+          .reduce((s, a) => s + Number(String(a.amount || 0).replace(/[^0-9.]/g, '')), 0);
+        const empDed = deductions.rows
+          .filter((d) => d.employee_id === empId)
+          .reduce((s, d) => s + Number(String(d.amount || 0).replace(/[^0-9.]/g, '')), 0);
+
+        const rh = resHist.rows.find((r) => r.employee_id === empId);
+        const decision = evaluateResidencyDecision(
+          {
+            residency_status: rh?.residency_status || det.residency_status,
+            date_of_birth: det.date_of_birth,
+            pr_effective_date: rh?.pr_effective_date || det.pr_effective_date,
+            work_pass_type: rh?.work_pass_type || det.work_pass_type,
+            cpf_arrangement: rh?.cpf_arrangement || det.cpf_arrangement,
+            levy_liable: rh?.levy_liable ?? (det.fwl_applicability === 'Yes'),
+            levy_amount_sgd: rh?.levy_amount_sgd ?? det.fwl_rate_value,
+          },
+          new Date(periodEnd)
+        );
+
         const ts = tsMap.get(empId);
         const normalHrs = Number(ts?.total_normal_hours || 0);
         const otHrs = Number(ts?.total_ot_hours || 0);
@@ -127,16 +170,27 @@ payrollRouter.post(
         const unpaidDays = ulMap.get(empId) || 0;
         const unpaidDed = Number(((basic / 22) * unpaidDays).toFixed(2));
         const reimb = clMap.get(empId) || 0;
-        const employerCpf = Number((basic * 0.17).toFixed(2));
-        const employerSdl = Number((basic * 0.0025).toFixed(2));
-        const calcNet = Math.max(0, Number((basic + otPay + reimb - unpaidDed).toFixed(2)));
+
+        // Exact FRS p.5 calculation contract (zero hardcoded CPF/SDL rates, flags missing config)
+        const calc = calculateFrsPayrollLine({
+          basicSalary: basic,
+          allowances: empAllow,
+          otPay,
+          otherEarnings: reimb,
+          otherDeductions: empDed + unpaidDed,
+          decision,
+          rateRows: rateTables.rows,
+          periodDate: periodEnd,
+        });
 
         const itemUp = await client.query(
           `INSERT INTO public.payroll_items
             (id, company_id, payroll_run_id, employee_id, period_month, basic_salary, normal_hours, ot_hours,
-             ot_pay, unpaid_leave_days, unpaid_leave_deduction, reimbursements, employer_cpf, employer_sdl,
+             ot_pay, unpaid_leave_days, unpaid_leave_deduction, allowances, employee_deductions, reimbursements,
+             gross_earnings, employee_cpf, employer_cpf, foreign_worker_levy, employer_sdl, shg_deduction,
+             employer_payroll_cost, statutory_flags, salary_version_date, residency_snapshot,
              calculated_net, net_payable, outstanding_balance, payment_status)
-           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$15,$15,'unpaid')
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22::jsonb,$23,$24,$25,$25,$25,'unpaid')
            ON CONFLICT (payroll_run_id, employee_id) DO UPDATE SET
              basic_salary = EXCLUDED.basic_salary,
              normal_hours = EXCLUDED.normal_hours,
@@ -144,9 +198,19 @@ payrollRouter.post(
              ot_pay = EXCLUDED.ot_pay,
              unpaid_leave_days = EXCLUDED.unpaid_leave_days,
              unpaid_leave_deduction = EXCLUDED.unpaid_leave_deduction,
+             allowances = EXCLUDED.allowances,
+             employee_deductions = EXCLUDED.employee_deductions,
              reimbursements = EXCLUDED.reimbursements,
+             gross_earnings = EXCLUDED.gross_earnings,
+             employee_cpf = EXCLUDED.employee_cpf,
              employer_cpf = EXCLUDED.employer_cpf,
+             foreign_worker_levy = EXCLUDED.foreign_worker_levy,
              employer_sdl = EXCLUDED.employer_sdl,
+             shg_deduction = EXCLUDED.shg_deduction,
+             employer_payroll_cost = EXCLUDED.employer_payroll_cost,
+             statutory_flags = EXCLUDED.statutory_flags,
+             salary_version_date = EXCLUDED.salary_version_date,
+             residency_snapshot = EXCLUDED.residency_snapshot,
              calculated_net = EXCLUDED.calculated_net,
              net_payable = COALESCE(payroll_items.override_amount, EXCLUDED.calculated_net),
              outstanding_balance = GREATEST(0, COALESCE(payroll_items.override_amount, EXCLUDED.calculated_net) - payroll_items.paid_amount),
@@ -164,10 +228,20 @@ payrollRouter.post(
             otPay,
             unpaidDays,
             unpaidDed,
+            empAllow,
+            empDed,
             reimb,
-            employerCpf,
-            employerSdl,
-            calcNet,
+            calc.grossEarnings,
+            calc.employeeCpf,
+            calc.employerCpf,
+            calc.foreignWorkerLevy,
+            calc.sdl,
+            calc.shg,
+            calc.employerPayrollCost,
+            JSON.stringify(calc.flags),
+            salaryVersionDate,
+            decision.residencyStatus || null,
+            calc.netPayable,
           ]
         );
         items.push(itemUp.rows[0]);
@@ -334,6 +408,10 @@ claimsRouter.post(
     const b = req.body || {};
     const empId = req.access.employeeId;
     if (!empId) return res.status(403).json({ success: false, message: 'Employee profile required.' });
+    const amount = Number(b.amount);
+    if (!Number.isFinite(amount) || amount <= 0) {
+      return res.json({ success: false, message: 'Claim amount must be greater than zero.' });
+    }
     const ins = await query(
       `INSERT INTO public.expense_claims
         (id, company_id, employee_id, submitted_by_user_id, category, amount, currency, project_code, description, receipt_file_id, claim_date)
@@ -344,7 +422,7 @@ claimsRouter.post(
         empId,
         req.auth.userId,
         b.category || 'Transport',
-        Number(b.amount || 0),
+        amount,
         b.currency || 'SGD',
         b.projectCode || null,
         b.description || null,

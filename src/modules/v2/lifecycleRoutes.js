@@ -100,7 +100,7 @@ publicResetRequestRouter.post(
       // PDF p.3: revoke ALL old sessions immediately after authorised password reset
       await client.query('UPDATE public.user_sessions SET is_revoked = TRUE WHERE user_id = $1', [r.user_id]);
       await client.query(
-        'UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+        'UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
         [r.user_id]
       );
     });
@@ -150,6 +150,15 @@ lifecycleRouter.post(
       ? String(tempPassword)
       : `Xp!${crypto.randomBytes(6).toString('base64url')}`;
 
+    // Must match employee_logins_login_role_check: 'Super Admin' | 'Admin' | 'Employee'
+    const normalizedRole =
+      role === 'Super Admin'
+        ? 'Super Admin'
+        : ['hr_admin', 'Admin', 'admin', 'administrator'].includes(String(role))
+        ? 'Admin'
+        : 'Employee';
+    const membershipRole = normalizedRole === 'Employee' ? 'member' : 'administrator';
+
     const empRes = await query(
       'SELECT id, name FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1',
       [req.access.companyId, employeeId]
@@ -178,16 +187,26 @@ lifecycleRouter.post(
         );
         await client.query(
           `INSERT INTO public.profiles (id, full_name, is_onboarded)
-           VALUES ($1, $2, TRUE) ON CONFLICT (id) DO NOTHING`,
+           VALUES ($1, $2, TRUE) ON CONFLICT (id) DO UPDATE SET is_onboarded = TRUE, updated_at = NOW()`,
           [userId, empRes.rows[0].name]
+        );
+      } else {
+        // Update password when HR explicitly sets/resets credentials
+        await client.query(
+          'UPDATE auth.users SET encrypted_password = $1, email_confirmed_at = COALESCE(email_confirmed_at, NOW()), updated_at = NOW() WHERE id = $2',
+          [pwdHash, userId]
+        );
+        await client.query(
+          'UPDATE public.profiles SET is_onboarded = TRUE, updated_at = NOW() WHERE id = $1',
+          [userId]
         );
       }
 
       await client.query(
         `INSERT INTO public.company_memberships (id, company_id, user_id, role)
          VALUES ($1, $2, $3, $4)
-         ON CONFLICT DO NOTHING`,
-        [crypto.randomUUID(), req.access.companyId, userId, role === 'hr_admin' ? 'admin' : 'employee']
+         ON CONFLICT (company_id, user_id) DO NOTHING`,
+        [crypto.randomUUID(), req.access.companyId, userId, membershipRole]
       );
 
       await client.query(
@@ -197,7 +216,7 @@ lifecycleRouter.post(
          ON CONFLICT (company_id, employee_id) DO UPDATE SET
            user_id = EXCLUDED.user_id, login_role = EXCLUDED.login_role,
            blocked = FALSE, deactivated_at = NULL, must_change_password = TRUE, updated_at = NOW()`,
-        [req.access.companyId, employeeId, userId, role]
+        [req.access.companyId, employeeId, userId, normalizedRole]
       );
     });
 
@@ -260,7 +279,7 @@ lifecycleRouter.post(
       if (userId) {
         await client.query('UPDATE public.user_sessions SET is_revoked = TRUE WHERE user_id = $1', [userId]);
         await client.query(
-          'UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
+          'UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL',
           [userId]
         );
       }

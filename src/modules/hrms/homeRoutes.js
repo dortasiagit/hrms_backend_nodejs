@@ -13,10 +13,13 @@ homeRouter.get(
     const today = new Date().toISOString().slice(0, 10);
 
     const [
+      adminRes,
       rosterRes,
       detailsRes,
       deptRes,
       locRes,
+      attSitesRes,
+      siteMembersRes,
       todayAttRes,
       weekAttRes,
       totpRes,
@@ -24,7 +27,19 @@ homeRouter.get(
       sessRes,
       expRes,
     ] = await Promise.all([
-      query('SELECT id, name, department, role, status, avatar, joined_date FROM public.employee_roster WHERE company_id = $1', [companyId]),
+      query(
+        `SELECT u.id AS user_id, u.email, p.full_name, p.designation, p.avatar_url
+           FROM public.company_memberships cm
+           JOIN auth.users u ON u.id = cm.user_id
+           LEFT JOIN public.profiles p ON p.id = u.id
+          WHERE cm.company_id = $1 AND lower(cm.role) IN ('owner', 'admin', 'administrator')
+          ORDER BY cm.created_at ASC
+          LIMIT 1`,
+        [companyId]
+      ),
+      query('SELECT id, name, department, role, status, avatar, joined_date FROM public.employee_roster WHERE company_id = $1 ORDER BY position ASC, created_at ASC', [companyId]).catch(() =>
+        query('SELECT id, name, department, role, status, avatar, joined_date FROM public.employee_roster WHERE company_id = $1 ORDER BY id ASC', [companyId])
+      ),
       query('SELECT employee_id, residency_status, work_pass_type FROM public.employee_details WHERE company_id = $1', [companyId]),
       query(
         `SELECT id, name, department_type, palette_index, icon_name, status
@@ -34,7 +49,23 @@ homeRouter.get(
         [companyId]
       ),
       query('SELECT id, name, address, city, country, latitude, longitude, is_hq FROM public.company_locations WHERE company_id = $1 ORDER BY is_hq DESC, name ASC', [companyId]),
-      query('SELECT employee_id, site, check_in, check_out FROM public.attendance_records WHERE company_id = $1 AND work_date = $2', [companyId, today]),
+      query(
+        `SELECT id, location_id, attendance_mode, radius_m
+           FROM public.attendance_sites
+          WHERE company_id = $1`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT m.employee_id, s.id AS site_id, s.location_id, l.name AS site_name,
+                s.attendance_mode AS mode, s.radius_m AS "radiusM"
+           FROM public.attendance_site_members m
+           JOIN public.attendance_sites s ON s.id = m.site_id
+           JOIN public.company_locations l ON l.id = s.location_id
+          WHERE m.company_id = $1
+          ORDER BY l.is_hq DESC, l.name ASC`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
+      query('SELECT employee_id, site, site_id, check_in, check_out FROM public.attendance_records WHERE company_id = $1 AND work_date = $2', [companyId, today]),
       query(
         `SELECT work_date::text AS date, COUNT(DISTINCT employee_id)::int AS present
            FROM public.attendance_records
@@ -60,7 +91,58 @@ homeRouter.get(
     ]);
 
     const employees = rosterRes.rows;
-    const totalEmployees = Math.max(1, employees.length + 1); // +1 administrator
+    const totalEmployees = Math.max(1, employees.length + (adminRes.rows.length > 0 ? 1 : 0));
+
+    // Unified employee lookup (EMP-001 + roster)
+    const allPeople = [];
+    if (adminRes.rows.length > 0) {
+      const a = adminRes.rows[0];
+      allPeople.push({
+        id: 'EMP-001',
+        name: a.full_name || a.email?.split('@')[0] || 'Administrator',
+        role: a.designation || 'Administrator',
+        department: 'Executive',
+        avatar: a.avatar_url || null,
+      });
+    }
+    for (const e of employees) {
+      allPeople.push({
+        id: e.id,
+        name: e.name,
+        role: e.role || 'Team Member',
+        department: e.department || 'Unassigned',
+        avatar: e.avatar || null,
+      });
+    }
+    const personById = new Map(allPeople.map((p) => [p.id, p]));
+    const todayAttByEmp = new Map(todayAttRes.rows.map((a) => [a.employee_id, a]));
+
+    // Assigned sites per employee
+    const sitesByEmp = new Map();
+    for (const m of siteMembersRes.rows) {
+      if (!sitesByEmp.has(m.employee_id)) sitesByEmp.set(m.employee_id, []);
+      sitesByEmp.get(m.employee_id).push({
+        id: m.site_id,
+        locationId: m.location_id,
+        name: m.site_name,
+        mode: m.mode || 'GPS',
+        radiusM: Number(m.radiusM || 25),
+      });
+    }
+
+    const employeeLocations = allPeople.map((p) => {
+      const att = todayAttByEmp.get(p.id);
+      const onSiteNow = Boolean(att?.check_in && !att?.check_out);
+      const completedToday = Boolean(att?.check_in && att?.check_out);
+      return {
+        ...p,
+        assignedSites: sitesByEmp.get(p.id) || [],
+        todaySite: att?.site || null,
+        checkIn: att?.check_in || null,
+        checkOut: att?.check_out || null,
+        attendanceStatus: onSiteNow ? 'on_site' : completedToday ? 'completed' : 'not_checked_in',
+      };
+    });
 
     // Category breakdown
     const categoryMap = { Citizen: 0, PR: 0, EP: 0, 'S Pass': 0, 'Work Permit': 0, Other: 0 };
@@ -94,13 +176,34 @@ homeRouter.get(
       };
     }).sort((a, b) => b.count - a.count);
 
-    // Live sites with checked-in count today
+    const attSiteByLoc = new Map(attSitesRes.rows.map((s) => [s.location_id, s]));
+
+    // Live sites with checked-in count AND assigned employees
     const liveSites = locRes.rows.map((loc) => {
+      const attSite = attSiteByLoc.get(loc.id);
       const activeCount = todayAttRes.rows.filter(
-        (a) => a.check_in && !a.check_out && String(a.site || '').toLowerCase() === String(loc.name || '').toLowerCase()
+        (a) =>
+          a.check_in &&
+          !a.check_out &&
+          ((attSite && String(a.site_id) === String(attSite.id)) ||
+            String(a.site || '').toLowerCase() === String(loc.name || '').toLowerCase())
       ).length;
+      const assignedEmployees = siteMembersRes.rows
+        .filter((m) => String(m.location_id) === String(loc.id))
+        .map((m) => {
+          const person = personById.get(m.employee_id);
+          const att = todayAttByEmp.get(m.employee_id);
+          return {
+            id: m.employee_id,
+            name: person?.name || m.employee_id,
+            role: person?.role || '',
+            avatar: person?.avatar || null,
+            onSiteNow: Boolean(att?.check_in && !att?.check_out),
+          };
+        });
       return {
         id: loc.id,
+        siteId: attSite?.id || null,
         name: loc.name,
         address: loc.address,
         city: loc.city,
@@ -108,7 +211,11 @@ homeRouter.get(
         latitude: loc.latitude,
         longitude: loc.longitude,
         isHq: Boolean(loc.is_hq),
+        mode: attSite?.attendance_mode || null,
+        radiusM: attSite ? Number(attSite.radius_m || 25) : null,
         activeCount,
+        assignedCount: assignedEmployees.length,
+        assignedEmployees,
       };
     });
 
@@ -129,12 +236,15 @@ homeRouter.get(
 
     // Recent activity
     const recentActivity = todayAttRes.rows.length > 0
-      ? todayAttRes.rows.slice(0, 5).map((a) => ({
-          type: a.check_out ? 'check_out' : 'check_in',
-          title: `${a.employee_id} ${a.check_out ? 'punched out' : 'punched in'}`,
-          subtitle: a.site || 'Headquarters',
-          timestamp: a.check_out || a.check_in,
-        }))
+      ? todayAttRes.rows.slice(0, 5).map((a) => {
+          const p = personById.get(a.employee_id);
+          return {
+            type: a.check_out ? 'check_out' : 'check_in',
+            title: `${p?.name || a.employee_id} ${a.check_out ? 'punched out' : 'punched in'}`,
+            subtitle: a.site || 'Headquarters',
+            timestamp: a.check_out || a.check_in,
+          };
+        })
       : employees.slice(0, 5).map((e) => ({
           type: 'onboard',
           title: `${e.name} joined`,
@@ -153,6 +263,7 @@ homeRouter.get(
       categories: Object.entries(categoryMap).map(([label, count]) => ({ label, count })),
       teams,
       liveSites,
+      employeeLocations,
       weeklyAttendance,
       recentActivity,
       expiryAlertCount: req.company.isAdmin ? expRes.rows.length : 0,

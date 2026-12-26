@@ -9,6 +9,7 @@
     "dev": "node --watch src/server.js",
     "db:migrate": "node src/db/migrate.js",
     "db:migrate:v2": "node src/db/migrate_v2.js",
+    "db:migrate:frs": "node src/db/migrate_frs.js",
     "test": "node --test"
   },
   "dependencies": {

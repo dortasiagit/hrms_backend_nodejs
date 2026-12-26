@@ -6,6 +6,7 @@ import { asyncHandler } from '../../middleware/errors.js';
 import { requireAuth, requireMfa } from '../../middleware/auth.js';
 import { saveStorageFile, readStorageFile, sanitizeSegment, contentTypeFromName } from '../../utils/storage.js';
 import { attachAccessContext, requireHrAdmin, logAudit } from './rbac.js';
+import { maskBankAccount } from '../frs/statutoryRules.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 25 * 1024 * 1024 } });
 
@@ -128,6 +129,11 @@ privateFilesRouter.get(
     }
 
     const data = await readStorageFile(f.storage_path);
+    await query(
+      `INSERT INTO public.private_file_access_logs (id, company_id, private_file_id, actor_user_id, action, ip_address)
+       VALUES ($1,$2,$3,$4,'download',$5)`,
+      [crypto.randomUUID(), req.access.companyId, f.id, req.auth.userId, req.ip || null]
+    ).catch(() => {});
     res.setHeader('Content-Type', f.mime_type || contentTypeFromName(f.file_name));
     res.setHeader('Content-Disposition', `private; filename="${encodeURIComponent(f.file_name)}"`);
     res.setHeader('Cache-Control', 'no-store');
@@ -166,6 +172,15 @@ profileRequestsRouter.get(
           ORDER BY created_at DESC`,
         [req.access.companyId, req.access.employeeId]
       );
+      rows.rows = rows.rows.map((r) =>
+        r.field_name === 'bank_account_number'
+          ? {
+              ...r,
+              old_value: maskBankAccount(r.old_value),
+              new_value: maskBankAccount(r.new_value),
+            }
+          : r
+      );
     }
     res.json({ success: true, requests: rows.rows });
   })
@@ -191,7 +206,9 @@ profileRequestsRouter.post(
       `SELECT "${fieldName}" AS val FROM public.employee_details WHERE company_id = $1 AND employee_id = $2 LIMIT 1`,
       [req.access.companyId, req.access.employeeId]
     );
-    const oldValue = detRes.rows[0]?.val ?? null;
+    const rawOldValue = detRes.rows[0]?.val ?? null;
+    const oldValue =
+      fieldName === 'bank_account_number' ? maskBankAccount(rawOldValue) : rawOldValue;
 
     const ins = await query(
       `INSERT INTO public.profile_change_requests
@@ -211,7 +228,14 @@ profileRequestsRouter.post(
       ]
     );
 
-    res.json({ success: true, request: ins.rows[0] });
+    const row = ins.rows[0];
+    res.json({
+      success: true,
+      request:
+        fieldName === 'bank_account_number'
+          ? { ...row, new_value: maskBankAccount(row.new_value) }
+          : row,
+    });
   })
 );
 

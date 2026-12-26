@@ -89,27 +89,62 @@ async function processAttendanceEvent({ companyId, employeeId, event, source = '
   if (skewMs > 15 * 60 * 1000) flags.push('FUTURE_CLOCK_SKEW');
   if (Date.now() - deviceTs.getTime() > 14 * 86400 * 1000) flags.push('DELAYED_OFFLINE_SYNC');
 
-  // 5. GPS geofence validation
+  // 5. GPS geofence validation (strict block for online GPS CLOCK_IN; offline entries stay flagged for HR review)
   let status = 'accepted';
   if (mode === 'GPS' && eventType === 'CLOCK_IN') {
+    const allowedRadiusM = Number(site?.radius_m || 25);
     if (event.latitude == null || event.longitude == null) {
+      if (source !== 'OFFLINE') {
+        return {
+          rejected: true,
+          code: 'MISSING_GPS',
+          eventId,
+          status: 'rejected',
+          allowedRadiusM,
+          message: 'Live GPS location is required to mark attendance at this site.',
+        };
+      }
       flags.push('MISSING_GPS');
     } else if (site?.latitude != null && site?.longitude != null) {
-      const dist = haversineMeters(Number(event.latitude), Number(event.longitude), Number(site.latitude), Number(site.longitude));
-      if (site.radius_m && dist > Number(site.radius_m)) {
-        flags.push(`OUTSIDE_GEOFENCE_${Math.round(dist)}M`);
+      const dist = haversineMeters(
+        Number(event.latitude),
+        Number(event.longitude),
+        Number(site.latitude),
+        Number(site.longitude)
+      );
+      const distanceM = Math.round(dist);
+      if (distanceM > allowedRadiusM) {
+        const metersToMove = Math.max(1, distanceM - allowedRadiusM);
+        if (source !== 'OFFLINE') {
+          return {
+            rejected: true,
+            code: 'OUTSIDE_GEOFENCE',
+            eventId,
+            status: 'rejected',
+            distanceM,
+            allowedRadiusM,
+            metersToMove,
+            siteLatitude: Number(site.latitude),
+            siteLongitude: Number(site.longitude),
+            siteName: site.name,
+            message: `You are ${distanceM}m away from ${site.name}. Move ${metersToMove}m closer (within ${allowedRadiusM}m) to mark attendance.`,
+          };
+        }
+        flags.push(`OUTSIDE_GEOFENCE_${distanceM}M`);
       }
     }
   }
 
   // 6. Prevent simultaneous open session on another site (PDF p.5: clock out of A before clock in at B)
+  // Checks open sessions within the last 24h to also cover overnight shifts spanning midnight
   if (eventType === 'CLOCK_IN') {
     const openRes = await query(
       `SELECT id, site_id, site_name FROM public.attendance_events
-        WHERE company_id = $1 AND employee_id = $2 AND work_date = $3
+        WHERE company_id = $1 AND employee_id = $2
           AND event_type = 'CLOCK_IN' AND clock_out_at IS NULL
-        LIMIT 1`,
-      [companyId, employeeId, workDate]
+          AND clock_in_at >= $3::timestamptz - INTERVAL '24 hours'
+        ORDER BY clock_in_at DESC LIMIT 1`,
+      [companyId, employeeId, deviceTs.toISOString()]
     );
     if (openRes.rows.length > 0 && String(openRes.rows[0].site_id) !== String(siteId)) {
       return {
@@ -121,18 +156,20 @@ async function processAttendanceEvent({ companyId, employeeId, event, source = '
     }
   }
 
-  // 7. Handle CLOCK_OUT by closing open session while preserving immutable GPS trail
+  // 7. Handle CLOCK_OUT by closing open session while preserving immutable GPS trail (overnight-safe)
   if (eventType === 'CLOCK_OUT') {
+    const outTime = event.clockOutAt ? new Date(event.clockOutAt) : deviceTs;
     const openRes = await query(
       `SELECT * FROM public.attendance_events
-        WHERE company_id = $1 AND employee_id = $2 AND work_date = $3
+        WHERE company_id = $1 AND employee_id = $2
           AND event_type = 'CLOCK_IN' AND clock_out_at IS NULL
+          AND clock_in_at >= $3::timestamptz - INTERVAL '24 hours'
+          AND clock_in_at <= $3::timestamptz + INTERVAL '15 minutes'
         ORDER BY clock_in_at DESC LIMIT 1`,
-      [companyId, employeeId, workDate]
+      [companyId, employeeId, outTime.toISOString()]
     );
     if (openRes.rows.length > 0) {
       const open = openRes.rows[0];
-      const outTime = event.clockOutAt ? new Date(event.clockOutAt) : deviceTs;
       const hours = Math.max(0, (outTime.getTime() - new Date(open.clock_in_at).getTime()) / 3600000);
       const upd = await query(
         `UPDATE public.attendance_events
@@ -334,9 +371,10 @@ attendanceV2Router.get(
            FROM public.attendance_events e
            LEFT JOIN public.employee_roster r ON r.company_id = e.company_id AND r.id = e.employee_id
           WHERE e.company_id = $1
-            AND ($2::date IS NULL OR e.work_date = $2::date)
-          ORDER BY e.work_date DESC LIMIT 200`,
-        [companyId, dateFilter]
+            AND ($2::text IS NULL OR e.verification_status = $2)
+            AND ($3::date IS NULL OR e.work_date = $3::date)
+          ORDER BY e.work_date DESC, e.server_received_at DESC LIMIT 200`,
+        [companyId, statusFilter, dateFilter]
       );
       const scoped = rows.rows.filter((ev) => canSupervisorAccess(req.access, ev.employee_id, ev.site_id));
       return res.json({ success: true, events: scoped });
@@ -346,19 +384,49 @@ attendanceV2Router.get(
     const rows = await query(
       `SELECT * FROM public.attendance_events
         WHERE company_id = $1 AND employee_id = $2
-        ORDER BY work_date DESC, server_received_at DESC LIMIT 100`,
-      [companyId, req.access.employeeId]
+          AND ($3::text IS NULL OR verification_status = $3)
+          AND ($4::date IS NULL OR work_date = $4::date)
+        ORDER BY work_date DESC, server_received_at DESC LIMIT 150`,
+      [companyId, req.access.employeeId, statusFilter, dateFilter]
     );
     res.json({ success: true, events: rows.rows });
   })
 );
 
-// Update site mode (GPS / MANUAL), grace period, timezone, project/client code
+// Update site mode (GPS / MANUAL), grace period, timezone, project/client code, and optional latitude/longitude
 attendanceV2Router.put(
   '/sites/:siteId/policy',
   requireHrAdmin,
   asyncHandler(async (req, res) => {
     const b = req.body || {};
+    const DECIMAL_COORD_REGEX = /^-?\d+(\.\d+)?$/;
+    const hasLat = b.latitude !== undefined && b.latitude !== null && String(b.latitude).trim() !== '';
+    const hasLng = b.longitude !== undefined && b.longitude !== null && String(b.longitude).trim() !== '';
+    let latVal = null;
+    let lngVal = null;
+    if (hasLat) {
+      const sLat = String(b.latitude).trim();
+      if (!DECIMAL_COORD_REGEX.test(sLat)) {
+        return res.json({ success: false, message: 'Latitude must be a decimal number only (no letters or symbols).' });
+      }
+      latVal = Number(sLat);
+      if (!Number.isFinite(latVal) || latVal < -90 || latVal > 90) {
+        return res.json({ success: false, message: 'Latitude must be between -90 and 90.' });
+      }
+      latVal = Number(latVal.toFixed(6));
+    }
+    if (hasLng) {
+      const sLng = String(b.longitude).trim();
+      if (!DECIMAL_COORD_REGEX.test(sLng)) {
+        return res.json({ success: false, message: 'Longitude must be a decimal number only (no letters or symbols).' });
+      }
+      lngVal = Number(sLng);
+      if (!Number.isFinite(lngVal) || lngVal < -180 || lngVal > 180) {
+        return res.json({ success: false, message: 'Longitude must be between -180 and 180.' });
+      }
+      lngVal = Number(lngVal.toFixed(6));
+    }
+
     const mode = String(b.attendanceMode || 'GPS').toUpperCase() === 'MANUAL' ? 'MANUAL' : 'GPS';
     const upd = await query(
       `UPDATE public.attendance_sites
@@ -382,7 +450,28 @@ attendanceV2Router.put(
         req.access.companyId,
       ]
     );
-    res.json({ success: true, site: upd.rows[0] });
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Site not found.' });
+    const site = upd.rows[0];
+
+    if (site.location_id && (hasLat || hasLng)) {
+      await query(
+        `UPDATE public.company_locations
+            SET latitude = CASE WHEN $1 THEN $2 ELSE latitude END,
+                longitude = CASE WHEN $3 THEN $4 ELSE longitude END,
+                updated_at = NOW()
+          WHERE id = $5 AND company_id = $6`,
+        [hasLat, latVal, hasLng, lngVal, site.location_id, req.access.companyId]
+      );
+    }
+
+    res.json({
+      success: true,
+      site: {
+        ...site,
+        ...(hasLat ? { latitude: latVal } : {}),
+        ...(hasLng ? { longitude: lngVal } : {}),
+      },
+    });
   })
 );
 
@@ -627,7 +716,7 @@ supervisorRouter.post(
     );
     if (upd.rows.length > 0) {
       await query('UPDATE public.user_sessions SET is_revoked = TRUE WHERE user_id = $1', [upd.rows[0].user_id]);
-      await query('UPDATE auth.refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
+      await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
         upd.rows[0].user_id,
       ]);
     }
