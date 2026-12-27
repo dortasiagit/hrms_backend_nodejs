@@ -858,29 +858,137 @@ intelligenceRouter.get(
   '/summary',
   asyncHandler(async (req, res) => {
     const companyId = req.access.companyId;
-    const [roster, events, leaves, payroll] = await Promise.all([
-      query('SELECT id, department, joined_date, status FROM public.employee_roster WHERE company_id = $1', [companyId]),
-      query('SELECT verification_status, declared_hours, approved_hours FROM public.attendance_events WHERE company_id = $1', [companyId]),
-      query('SELECT status, is_emergency, total_days FROM public.leave_requests WHERE company_id = $1', [companyId]),
-      query('SELECT payment_status, net_payable, paid_amount FROM public.payroll_items WHERE company_id = $1', [companyId]),
-    ]);
+    const period = req.query.period && /^\d{4}-\d{2}$/.test(String(req.query.period))
+      ? String(req.query.period)
+      : null;
+
+    const [roster, events, webAtt, leaves, payroll, claims, timesheets, sites, members, rates, compAlerts] =
+      await Promise.all([
+        query('SELECT id, department, joined_date, status FROM public.employee_roster WHERE company_id = $1', [companyId]),
+        query(
+          `SELECT verification_status, declared_hours, approved_hours, work_date
+             FROM public.attendance_events
+            WHERE company_id = $1 AND ($2::text IS NULL OR to_char(work_date, 'YYYY-MM') = $2)`,
+          [companyId, period]
+        ),
+        query(
+          `SELECT employee_id, work_date, check_in, check_out
+             FROM public.attendance_records
+            WHERE company_id = $1 AND ($2::text IS NULL OR to_char(work_date, 'YYYY-MM') = $2)`,
+          [companyId, period]
+        ).catch(() => ({ rows: [] })),
+        query(
+          `SELECT status, is_emergency, total_days
+             FROM public.leave_requests
+            WHERE company_id = $1 AND ($2::text IS NULL OR to_char(start_date, 'YYYY-MM') = $2)`,
+          [companyId, period]
+        ),
+        query(
+          `SELECT payment_status, net_payable, paid_amount, employer_payroll_cost, gross_earnings
+             FROM public.payroll_items
+            WHERE company_id = $1 AND ($2::text IS NULL OR period_month = $2)`,
+          [companyId, period]
+        ),
+        query(
+          `SELECT status, amount
+             FROM public.expense_claims
+            WHERE company_id = $1 AND ($2::text IS NULL OR to_char(claim_date, 'YYYY-MM') = $2)`,
+          [companyId, period]
+        ),
+        query(
+          `SELECT status, total_normal_hours, total_ot_hours
+             FROM public.monthly_timesheets
+            WHERE company_id = $1 AND ($2::text IS NULL OR period_month = $2)`,
+          [companyId, period]
+        ),
+        query(
+          `SELECT s.id, l.name, s.attendance_mode AS mode, s.radius_m AS "radiusM"
+             FROM public.attendance_sites s
+             JOIN public.company_locations l ON l.id = s.location_id
+            WHERE s.company_id = $1
+            ORDER BY l.name ASC`,
+          [companyId]
+        ).catch(() => ({ rows: [] })),
+        query('SELECT site_id, employee_id FROM public.attendance_site_members WHERE company_id = $1', [companyId]).catch(() => ({ rows: [] })),
+        query('SELECT rule_type, is_active FROM public.statutory_rate_tables WHERE company_id = $1 AND is_active = TRUE', [companyId]).catch(() => ({ rows: [] })),
+        query(
+          `SELECT COUNT(*)::int AS cnt FROM public.employee_compliance_records
+            WHERE company_id = $1 AND expiry_date IS NOT NULL AND expiry_date <= CURRENT_DATE + INTERVAL '90 days'`,
+          [companyId]
+        ).catch(() => ({ rows: [{ cnt: 0 }] })),
+      ]);
 
     const flagged = events.rows.filter((e) => e.verification_status === 'needs_review').length;
-    const totalHours = events.rows.reduce((s, e) => s + Number(e.approved_hours || e.declared_hours || 0), 0);
-    const emergencyCount = leaves.rows.filter((l) => l.is_emergency).length;
+    const eventHours = events.rows.reduce((s, e) => s + Number(e.approved_hours || e.declared_hours || 0), 0);
+    const webHours = webAtt.rows.reduce((s, r) => {
+      if (r.check_in && r.check_out) {
+        return s + Math.max(0, (new Date(r.check_out).getTime() - new Date(r.check_in).getTime()) / 3600000);
+      }
+      return s;
+    }, 0);
+    const openWebSessions = webAtt.rows.filter((r) => r.check_in && !r.check_out).length;
+
     const totalPayroll = payroll.rows.reduce((s, p) => s + Number(p.net_payable || 0), 0);
     const totalPaid = payroll.rows.reduce((s, p) => s + Number(p.paid_amount || 0), 0);
+    const totalEmployerCost = payroll.rows.reduce((s, p) => s + Number(p.employer_payroll_cost || 0), 0);
+    const totalGross = payroll.rows.reduce((s, p) => s + Number(p.gross_earnings || 0), 0);
+
+    // Department headcount
+    const deptCounts = new Map([['Executive', 1]]);
+    for (const r of roster.rows) {
+      const d = r.department || 'Unassigned';
+      deptCounts.set(d, (deptCounts.get(d) || 0) + 1);
+    }
+    const byDepartment = [...deptCounts.entries()]
+      .map(([department, count]) => ({ department, count }))
+      .sort((a, b) => b.count - a.count);
+
+    // Site coverage
+    const bySite = sites.rows.map((s) => ({
+      id: s.id,
+      name: s.name,
+      mode: s.mode || 'GPS',
+      radiusM: Number(s.radiusM || 25),
+      assignedCount: members.rows.filter((m) => String(m.site_id) === String(s.id)).length,
+    }));
+
+    // Statutory coverage
+    const statCounts = {
+      CPF: rates.rows.filter((r) => r.rule_type === 'CPF').length,
+      SDL: rates.rows.filter((r) => r.rule_type === 'SDL').length,
+      SHG: rates.rows.filter((r) => r.rule_type === 'SHG').length,
+    };
 
     res.json({
       success: true,
+      period: period || 'all',
       metrics: {
         activeHeadcount: roster.rows.filter((r) => r.status === 'Active').length + 1,
-        totalLoggedHours: Number(totalHours.toFixed(1)),
-        flaggedAttendanceCount: flagged,
-        emergencyLeaveCount: emergencyCount,
+        probationCount: roster.rows.filter((r) => r.status === 'Probation').length,
+        totalLoggedHours: Number((eventHours + webHours).toFixed(1)),
+        totalOtHours: Number(timesheets.rows.reduce((s, t) => s + Number(t.total_ot_hours || 0), 0).toFixed(1)),
+        flaggedAttendanceCount: flagged + openWebSessions,
+        emergencyLeaveCount: leaves.rows.filter((l) => l.is_emergency).length,
+        pendingLeaveCount: leaves.rows.filter((l) => l.status === 'pending').length,
+        approvedLeaveDays: Number(leaves.rows.filter((l) => l.status === 'approved').reduce((s, l) => s + Number(l.total_days || 0), 0).toFixed(1)),
+        totalGrossPayroll: Number(totalGross.toFixed(2)),
         totalPayrollLiability: Number(totalPayroll.toFixed(2)),
         totalPayrollPaid: Number(totalPaid.toFixed(2)),
+        totalEmployerCost: Number(totalEmployerCost.toFixed(2)),
         outstandingPayroll: Number(Math.max(0, totalPayroll - totalPaid).toFixed(2)),
+        pendingClaimsCount: claims.rows.filter((c) => c.status === 'pending').length,
+        pendingClaimsAmount: Number(claims.rows.filter((c) => c.status === 'pending').reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)),
+        approvedClaimsAmount: Number(claims.rows.filter((c) => c.status === 'approved').reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)),
+        paidClaimsAmount: Number(claims.rows.filter((c) => c.status === 'paid').reduce((s, c) => s + Number(c.amount || 0), 0).toFixed(2)),
+        timesheetsDraft: timesheets.rows.filter((t) => t.status === 'draft').length,
+        timesheetsPending: timesheets.rows.filter((t) => ['submitted', 'supervisor_certified'].includes(t.status)).length,
+        timesheetsLocked: timesheets.rows.filter((t) => t.status === 'payroll_locked').length,
+        totalSites: sites.rows.length,
+        assignedEmployeesCount: new Set(members.rows.map((m) => m.employee_id)).size,
+        expiringDocsCount: compAlerts.rows[0]?.cnt || 0,
+        statutoryCoverage: statCounts,
+        byDepartment,
+        bySite,
       },
     });
   })
