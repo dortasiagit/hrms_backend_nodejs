@@ -252,6 +252,39 @@ securitySettingsRouter.delete(
 
 // --- Reauthentication (step-up) ---
 securitySettingsRouter.post(
+  '/password/change',
+  asyncHandler(async (req, res) => {
+    const currentPassword = String(req.body?.currentPassword || '');
+    const newPassword = String(req.body?.newPassword || '');
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ success: false, message: 'Current password and new password are required.' });
+    }
+    if (newPassword.length < 8) {
+      return res.status(400).json({ success: false, message: 'New password must be at least 8 characters.' });
+    }
+    if (currentPassword === newPassword) {
+      return res.status(400).json({ success: false, message: 'New password must be different from your current password.' });
+    }
+    const user = await findUserById(req.auth.userId);
+    const ok = await comparePassword(currentPassword, user?.password_hash);
+    if (!ok) {
+      return res.status(400).json({ success: false, message: 'Current password is incorrect.' });
+    }
+    const hash = await hashPassword(newPassword);
+    await query('UPDATE auth.users SET encrypted_password = $1, updated_at = NOW() WHERE id = $2', [
+      hash,
+      req.auth.userId,
+    ]);
+    await query(
+      'UPDATE public.employee_logins SET must_change_password = FALSE, updated_at = NOW() WHERE user_id = $1',
+      [req.auth.userId]
+    ).catch(() => {});
+    await recordSecurityLog(req.auth.userId, 'password_changed', 'Changed account password from Personal Settings.');
+    return res.json({ success: true, message: 'Password updated successfully.' });
+  })
+);
+
+securitySettingsRouter.post(
   '/reauth/password',
   asyncHandler(async (req, res) => {
     const user = await findUserById(req.auth.userId);

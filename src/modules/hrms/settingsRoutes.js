@@ -69,27 +69,44 @@ settingsRouter.put(
 );
 
 // --- Profile Settings ---
+const ALLOWED_GENDERS = new Set(['', 'Male', 'Female', 'Non-binary', 'Prefer not to say']);
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MOBILE_RE = /^[+\d()\-\s]{6,20}$/;
+
+function formatProfileRow(p, auth, company) {
+  return {
+    firstName: p?.first_name || '',
+    lastName: p?.last_name || '',
+    fullName: p?.full_name || '',
+    designation: p?.designation || '',
+    nationality: p?.nationality || '',
+    mobile: p?.mobile || '',
+    dateOfBirth: p?.date_of_birth ? String(p.date_of_birth).slice(0, 10) : '',
+    gender: p?.gender || '',
+    avatarUrl: p?.avatar_url || null,
+    isPublicProfile: p ? Boolean(p.is_public_profile) : true,
+    email: auth?.email || '',
+    role: company?.role || '',
+    isAdmin: Boolean(company?.isAdmin),
+    updatedAt: p?.updated_at || null,
+  };
+}
+
 settingsRouter.get(
   '/profile',
   asyncHandler(async (req, res) => {
-    const pRes = await query('SELECT * FROM public.profiles WHERE id = $1 LIMIT 1', [req.auth.userId]);
-    const p = pRes.rows[0];
+    const pRes = await query(
+      `SELECT id, first_name, last_name, full_name, designation, nationality,
+              mobile, date_of_birth::text AS date_of_birth, gender, avatar_url,
+              is_public_profile, updated_at
+         FROM public.profiles
+        WHERE id = $1
+        LIMIT 1`,
+      [req.auth.userId]
+    );
     res.json({
       success: true,
-      profile: p
-        ? {
-            firstName: p.first_name,
-            lastName: p.last_name,
-            fullName: p.full_name,
-            designation: p.designation,
-            nationality: p.nationality,
-            mobile: p.mobile,
-            dateOfBirth: p.date_of_birth,
-            gender: p.gender,
-            avatarUrl: p.avatar_url,
-            isPublicProfile: Boolean(p.is_public_profile),
-          }
-        : {},
+      profile: formatProfileRow(pRes.rows[0], req.auth, req.company),
     });
   })
 );
@@ -98,35 +115,123 @@ settingsRouter.put(
   '/profile',
   asyncHandler(async (req, res) => {
     const b = req.body || {};
-    const fullName =
-      b.fullName || `${b.firstName || ''} ${b.lastName || ''}`.trim() || null;
-    await query(
-      `UPDATE public.profiles
-          SET first_name = COALESCE($1, first_name),
-              last_name = COALESCE($2, last_name),
-              full_name = COALESCE($3, full_name),
-              designation = COALESCE($4, designation),
-              nationality = COALESCE($5, nationality),
-              mobile = COALESCE($6, mobile),
-              date_of_birth = COALESCE($7, date_of_birth),
-              gender = COALESCE($8, gender),
-              avatar_url = COALESCE($9, avatar_url),
-              updated_at = NOW()
-        WHERE id = $10`,
+    const existingRes = await query(
+      `SELECT id, first_name, last_name, full_name, designation, nationality,
+              mobile, date_of_birth::text AS date_of_birth, gender, avatar_url,
+              is_public_profile
+         FROM public.profiles
+        WHERE id = $1
+        LIMIT 1`,
+      [req.auth.userId]
+    );
+    const cur = existingRes.rows[0] || {};
+
+    const has = (k) => Object.prototype.hasOwnProperty.call(b, k);
+    const cleanText = (k, fallback, maxLen = 120) => {
+      if (!has(k)) return fallback ?? null;
+      const v = String(b[k] ?? '').trim();
+      return v ? v.slice(0, maxLen) : null;
+    };
+
+    const firstName = cleanText('firstName', cur.first_name, 80);
+    const lastName = cleanText('lastName', cur.last_name, 80);
+    const designation = cleanText('designation', cur.designation, 120);
+    const nationality = cleanText('nationality', cur.nationality, 80);
+    const mobile = cleanText('mobile', cur.mobile, 24);
+    const dateOfBirth = has('dateOfBirth')
+      ? (String(b.dateOfBirth || '').trim() || null)
+      : (cur.date_of_birth || null);
+    const gender = has('gender')
+      ? (String(b.gender || '').trim() || null)
+      : (cur.gender || null);
+    const isPublicProfile =
+      has('isPublicProfile') && req.company.isAdmin
+        ? Boolean(b.isPublicProfile)
+        : (cur.is_public_profile !== undefined ? Boolean(cur.is_public_profile) : true);
+
+    if (!firstName) {
+      return res.status(400).json({ success: false, message: 'First name is required.' });
+    }
+    if (mobile && !MOBILE_RE.test(mobile)) {
+      return res.status(400).json({ success: false, message: 'Enter a valid mobile number (digits, +, -, spaces).' });
+    }
+    if (dateOfBirth) {
+      if (!DATE_RE.test(dateOfBirth) || Number.isNaN(Date.parse(`${dateOfBirth}T00:00:00Z`))) {
+        return res.status(400).json({ success: false, message: 'Date of birth must be a valid YYYY-MM-DD date.' });
+      }
+      const todayIso = new Date().toISOString().slice(0, 10);
+      if (dateOfBirth > todayIso) {
+        return res.status(400).json({ success: false, message: 'Date of birth cannot be in the future.' });
+      }
+    }
+    if (gender && !ALLOWED_GENDERS.has(gender)) {
+      return res.status(400).json({ success: false, message: 'Invalid gender selection.' });
+    }
+
+    let avatarUrl = cur.avatar_url || null;
+    if (b.removeAvatar) {
+      avatarUrl = null;
+    } else if (has('avatarUrl')) {
+      const candidate = String(b.avatarUrl || '').trim();
+      if (!candidate) {
+        avatarUrl = null;
+      } else if (/^https?:\/\//i.test(candidate) || (candidate.startsWith('/') && !candidate.startsWith('//'))) {
+        avatarUrl = candidate.slice(0, 500);
+      } else {
+        return res.status(400).json({ success: false, message: 'Avatar URL must be a valid http(s) or relative path.' });
+      }
+    }
+
+    const fullName = `${firstName} ${lastName || ''}`.trim();
+
+    const upd = await query(
+      `INSERT INTO public.profiles (
+         id, first_name, last_name, full_name, designation, nationality,
+         mobile, date_of_birth, gender, avatar_url, is_public_profile, updated_at
+       )
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NOW())
+       ON CONFLICT (id) DO UPDATE SET
+         first_name = EXCLUDED.first_name,
+         last_name = EXCLUDED.last_name,
+         full_name = EXCLUDED.full_name,
+         designation = EXCLUDED.designation,
+         nationality = EXCLUDED.nationality,
+         mobile = EXCLUDED.mobile,
+         date_of_birth = EXCLUDED.date_of_birth,
+         gender = EXCLUDED.gender,
+         avatar_url = EXCLUDED.avatar_url,
+         is_public_profile = EXCLUDED.is_public_profile,
+         updated_at = NOW()
+       RETURNING id, first_name, last_name, full_name, designation, nationality,
+                 mobile, date_of_birth::text AS date_of_birth, gender, avatar_url,
+                 is_public_profile, updated_at`,
       [
-        b.firstName || null,
-        b.lastName || null,
-        fullName,
-        b.designation || null,
-        b.nationality || null,
-        b.mobile || null,
-        b.dateOfBirth || null,
-        b.gender || null,
-        b.avatarUrl || null,
         req.auth.userId,
+        firstName,
+        lastName,
+        fullName,
+        designation,
+        nationality,
+        mobile,
+        dateOfBirth,
+        gender,
+        avatarUrl,
+        isPublicProfile,
       ]
     );
-    res.json({ success: true });
+
+    await query(
+      `UPDATE auth.users
+          SET raw_user_meta_data = COALESCE(raw_user_meta_data, '{}'::jsonb) || jsonb_build_object('full_name', $1::text),
+              updated_at = NOW()
+        WHERE id = $2`,
+      [fullName, req.auth.userId]
+    ).catch(() => {});
+
+    res.json({
+      success: true,
+      profile: formatProfileRow(upd.rows[0], req.auth, req.company),
+    });
   })
 );
 
