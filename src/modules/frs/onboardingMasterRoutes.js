@@ -687,15 +687,81 @@ frsRouter.post(
 );
 
 // Configurable effective-dated Statutory Rate Tables (CPF / SDL / SHG — zero hardcoded rates!)
+const ALLOWED_RULE_TYPES = new Set(['CPF', 'SDL', 'SHG']);
+const ALLOWED_RESIDENCY = new Set(['ALL', 'Citizen', 'PR_Y1', 'PR_Y2', 'PR_Y3_PLUS']);
+const ALLOWED_PR_ARR = new Set(['FULL', 'GRADUATED', 'ALL']);
+
+function validateRatePayload(b = {}) {
+  const ruleType = String(b.ruleType || '').toUpperCase();
+  if (!ALLOWED_RULE_TYPES.has(ruleType)) return { error: 'Rule type must be CPF, SDL, or SHG.' };
+  const residencyClass = ALLOWED_RESIDENCY.has(b.residencyClass) ? b.residencyClass : 'ALL';
+  const prArrangement = ALLOWED_PR_ARR.has(b.prArrangement) ? b.prArrangement : 'FULL';
+  const minAge = Number(b.minAge ?? 0);
+  const maxAge = Number(b.maxAge ?? 150);
+  if (!Number.isFinite(minAge) || !Number.isFinite(maxAge) || minAge < 0 || maxAge < minAge) {
+    return { error: 'Max age must be greater than or equal to Min age (both >= 0).' };
+  }
+  const employeeRate = Number(b.employeeRate ?? 0);
+  const employerRate = Number(b.employerRate ?? 0);
+  if (!Number.isFinite(employeeRate) || employeeRate < 0 || employeeRate > 1) {
+    return { error: 'Employee rate must be a decimal between 0 and 1 (e.g. 0.20 for 20%).' };
+  }
+  if (!Number.isFinite(employerRate) || employerRate < 0 || employerRate > 1) {
+    return { error: 'Employer rate must be a decimal between 0 and 1 (e.g. 0.17 for 17%).' };
+  }
+  const wageCeiling = b.wageCeiling != null && b.wageCeiling !== '' ? Number(b.wageCeiling) : null;
+  if (wageCeiling != null && (!Number.isFinite(wageCeiling) || wageCeiling < 0)) {
+    return { error: 'Wage ceiling must be a positive number.' };
+  }
+  const flatAmount = b.flatAmount != null && b.flatAmount !== '' ? Number(b.flatAmount) : null;
+  if (flatAmount != null && (!Number.isFinite(flatAmount) || flatAmount < 0)) {
+    return { error: 'Flat amount must be a positive number.' };
+  }
+  if (!b.effectiveFrom) return { error: 'Effective From date is required.' };
+  if (b.effectiveTo && String(b.effectiveTo) < String(b.effectiveFrom)) {
+    return { error: 'Effective To date cannot be before Effective From date.' };
+  }
+  return {
+    ruleType,
+    residencyClass,
+    prArrangement,
+    minAge,
+    maxAge,
+    wageCeiling,
+    employeeRate,
+    employerRate,
+    flatAmount,
+    effectiveFrom: String(b.effectiveFrom).slice(0, 10),
+    effectiveTo: b.effectiveTo ? String(b.effectiveTo).slice(0, 10) : null,
+    sourceNote: b.sourceNote ? String(b.sourceNote).trim() : null,
+  };
+}
+
+const RATE_SELECT_COLS = `
+  id, company_id, jurisdiction, rule_type, residency_class, pr_arrangement,
+  min_age, max_age, wage_ceiling, employee_rate, employer_rate, flat_amount,
+  effective_from::text AS effective_from, effective_to::text AS effective_to,
+  source_note, is_active, created_by, created_at
+`;
+
 frsRouter.get(
   '/statutory-rates',
   requireHrAdmin,
   asyncHandler(async (req, res) => {
     const rows = await query(
-      'SELECT * FROM public.statutory_rate_tables WHERE company_id = $1 ORDER BY rule_type ASC, effective_from DESC, residency_class ASC',
+      `SELECT ${RATE_SELECT_COLS}
+         FROM public.statutory_rate_tables
+        WHERE company_id = $1
+        ORDER BY rule_type ASC, effective_from DESC, residency_class ASC`,
       [req.access.companyId]
     );
-    res.json({ success: true, rates: rows.rows });
+    const active = rows.rows.filter((r) => r.is_active);
+    const coverage = {
+      CPF: active.filter((r) => r.rule_type === 'CPF').length,
+      SDL: active.filter((r) => r.rule_type === 'SDL').length,
+      SHG: active.filter((r) => r.rule_type === 'SHG').length,
+    };
+    res.json({ success: true, rates: rows.rows, coverage });
   })
 );
 
@@ -703,28 +769,31 @@ frsRouter.post(
   '/statutory-rates',
   requireHrAdmin,
   asyncHandler(async (req, res) => {
-    const b = req.body || {};
+    const v = validateRatePayload(req.body || {});
+    if (v.error) return res.json({ success: false, message: v.error });
+
     const ins = await query(
       `INSERT INTO public.statutory_rate_tables
         (id, company_id, jurisdiction, rule_type, residency_class, pr_arrangement,
          min_age, max_age, wage_ceiling, employee_rate, employer_rate, flat_amount,
          effective_from, effective_to, source_note, is_active, created_by)
-       VALUES ($1,$2,'SG',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,TRUE,$15) RETURNING *`,
+       VALUES ($1,$2,'SG',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::date,$13::date,$14,TRUE,$15)
+       RETURNING ${RATE_SELECT_COLS}`,
       [
         crypto.randomUUID(),
         req.access.companyId,
-        b.ruleType,
-        b.residencyClass || 'ALL',
-        b.prArrangement || 'FULL',
-        Number(b.minAge ?? 0),
-        Number(b.maxAge ?? 150),
-        b.wageCeiling != null && b.wageCeiling !== '' ? Number(b.wageCeiling) : null,
-        Number(b.employeeRate ?? 0),
-        Number(b.employerRate ?? 0),
-        b.flatAmount != null && b.flatAmount !== '' ? Number(b.flatAmount) : null,
-        b.effectiveFrom,
-        b.effectiveTo || null,
-        b.sourceNote || null,
+        v.ruleType,
+        v.residencyClass,
+        v.prArrangement,
+        v.minAge,
+        v.maxAge,
+        v.wageCeiling,
+        v.employeeRate,
+        v.employerRate,
+        v.flatAmount,
+        v.effectiveFrom,
+        v.effectiveTo,
+        v.sourceNote,
         req.auth.userId,
       ]
     );
@@ -741,14 +810,142 @@ frsRouter.post(
   })
 );
 
+frsRouter.put(
+  '/statutory-rates/:id',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const b = req.body || {};
+    // Quick active/inactive toggle
+    if (Object.keys(b).length === 1 && typeof b.isActive === 'boolean') {
+      const tgl = await query(
+        `UPDATE public.statutory_rate_tables
+            SET is_active = $1
+          WHERE id = $2 AND company_id = $3
+          RETURNING ${RATE_SELECT_COLS}`,
+        [b.isActive, req.params.id, req.access.companyId]
+      );
+      if (tgl.rows.length === 0) return res.json({ success: false, message: 'Rule not found.' });
+      await logAudit({
+        companyId: req.access.companyId,
+        actorUserId: req.auth.userId,
+        actorRole: req.access.role,
+        entityType: 'statutory_rate_table',
+        entityId: tgl.rows[0].id,
+        action: b.isActive ? 'STATUTORY_RATE_ACTIVATED' : 'STATUTORY_RATE_DEACTIVATED',
+      });
+      return res.json({ success: true, rate: tgl.rows[0] });
+    }
+
+    const v = validateRatePayload(b);
+    if (v.error) return res.json({ success: false, message: v.error });
+
+    const upd = await query(
+      `UPDATE public.statutory_rate_tables
+          SET rule_type = $1,
+              residency_class = $2,
+              pr_arrangement = $3,
+              min_age = $4,
+              max_age = $5,
+              wage_ceiling = $6,
+              employee_rate = $7,
+              employer_rate = $8,
+              flat_amount = $9,
+              effective_from = $10::date,
+              effective_to = $11::date,
+              source_note = $12,
+              is_active = COALESCE($13, is_active)
+        WHERE id = $14 AND company_id = $15
+        RETURNING ${RATE_SELECT_COLS}`,
+      [
+        v.ruleType,
+        v.residencyClass,
+        v.prArrangement,
+        v.minAge,
+        v.maxAge,
+        v.wageCeiling,
+        v.employeeRate,
+        v.employerRate,
+        v.flatAmount,
+        v.effectiveFrom,
+        v.effectiveTo,
+        v.sourceNote,
+        b.isActive !== undefined ? Boolean(b.isActive) : null,
+        req.params.id,
+        req.access.companyId,
+      ]
+    );
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Rule not found.' });
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'statutory_rate_table',
+      entityId: upd.rows[0].id,
+      action: 'STATUTORY_RATE_UPDATED',
+      newValue: upd.rows[0],
+    });
+    res.json({ success: true, rate: upd.rows[0] });
+  })
+);
+
+// Preview/simulate exact payroll statutory calculation against saved rate tables
+frsRouter.post(
+  '/statutory-rates/simulate',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const b = req.body || {};
+    const periodDate = String(b.periodDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+    const grossSalary = Number(b.grossSalary || 0);
+    const age = b.age != null && b.age !== '' ? Number(b.age) : 30;
+    const residencyStatus = String(b.residencyStatus || 'Citizen');
+    const prYears = String(b.prArrangement || 'FULL');
+
+    const ratesRes = await query(
+      `SELECT ${RATE_SELECT_COLS} FROM public.statutory_rate_tables WHERE company_id = $1 AND is_active = TRUE`,
+      [req.access.companyId]
+    );
+
+    const decision = {
+      residencyStatus,
+      residencyClass: residencyStatus,
+      cpfEnabled: ['Citizen', 'PR_Y1', 'PR_Y2', 'PR_Y3_PLUS'].includes(residencyStatus),
+      cpfArrangement: prYears,
+      age,
+      levyApplicable: false,
+      levyAmountSgd: null,
+    };
+
+    const result = calculateFrsPayrollLine({
+      basicSalary: grossSalary,
+      decision,
+      rateRows: ratesRes.rows,
+      periodDate,
+    });
+
+    res.json({ success: true, periodDate, input: { grossSalary, age, residencyStatus, prArrangement: prYears }, result });
+  })
+);
+
 frsRouter.delete(
   '/statutory-rates/:id',
   requireHrAdmin,
   asyncHandler(async (req, res) => {
-    await query('DELETE FROM public.statutory_rate_tables WHERE id = $1 AND company_id = $2', [
-      req.params.id,
-      req.access.companyId,
-    ]);
+    const del = await query(
+      'DELETE FROM public.statutory_rate_tables WHERE id = $1 AND company_id = $2 RETURNING id, rule_type, residency_class',
+      [req.params.id, req.access.companyId]
+    );
+    if (del.rows.length > 0) {
+      await logAudit({
+        companyId: req.access.companyId,
+        actorUserId: req.auth.userId,
+        actorRole: req.access.role,
+        entityType: 'statutory_rate_table',
+        entityId: del.rows[0].id,
+        action: 'STATUTORY_RATE_DELETED',
+        oldValue: del.rows[0],
+      });
+    }
     res.json({ success: true });
   })
 );
