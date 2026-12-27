@@ -37,15 +37,36 @@ payrollRouter.get(
   asyncHandler(async (req, res) => {
     const period = req.query.period ? String(req.query.period) : null;
     if (req.access.isAdmin) {
-      const rows = await query(
-        `SELECT p.*, r.name AS employee_name, r.department
-           FROM public.payroll_items p
-           LEFT JOIN public.employee_roster r ON r.company_id = p.company_id AND r.id = p.employee_id
-          WHERE p.company_id = $1 AND ($2::text IS NULL OR p.period_month = $2)
-          ORDER BY p.period_month DESC, p.employee_id ASC`,
-        [req.access.companyId, period]
-      );
-      return res.json({ success: true, items: rows.rows });
+      const [rows, runRes] = await Promise.all([
+        query(
+          `SELECT p.*,
+                  CASE
+                    WHEN p.employee_id = 'EMP-001' THEN COALESCE(
+                      (SELECT COALESCE(pr.full_name, split_part(u.email, '@', 1))
+                         FROM public.company_memberships cm
+                         JOIN auth.users u ON u.id = cm.user_id
+                         LEFT JOIN public.profiles pr ON pr.id = u.id
+                        WHERE cm.company_id = p.company_id AND lower(cm.role) IN ('owner', 'admin', 'administrator')
+                        ORDER BY cm.created_at ASC LIMIT 1),
+                      'Administrator'
+                    )
+                    ELSE r.name
+                  END AS employee_name,
+                  CASE WHEN p.employee_id = 'EMP-001' THEN 'Executive' ELSE r.department END AS department
+             FROM public.payroll_items p
+             LEFT JOIN public.employee_roster r ON r.company_id = p.company_id AND r.id = p.employee_id
+            WHERE p.company_id = $1 AND ($2::text IS NULL OR p.period_month = $2)
+            ORDER BY p.period_month DESC, p.employee_id ASC`,
+          [req.access.companyId, period]
+        ),
+        period
+          ? query(
+              'SELECT * FROM public.payroll_runs WHERE company_id = $1 AND period_month = $2 LIMIT 1',
+              [req.access.companyId, period]
+            )
+          : Promise.resolve({ rows: [] }),
+      ]);
+      return res.json({ success: true, items: rows.rows, run: runRes.rows[0] || null });
     }
 
     // Employee mobile view (PDF p.12, p.13):
@@ -254,6 +275,167 @@ payrollRouter.post(
   })
 );
 
+// Payroll run workflow: calculated -> approved -> locked (or reopen with reason)
+payrollRouter.post(
+  '/runs/:period/transition',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const period = String(req.params.period || '');
+    const { action, reason } = req.body || {};
+    if (!/^\d{4}-\d{2}$/.test(period)) {
+      return res.json({ success: false, message: 'Invalid period format (YYYY-MM).' });
+    }
+    const rRes = await query(
+      'SELECT * FROM public.payroll_runs WHERE company_id = $1 AND period_month = $2 LIMIT 1',
+      [req.access.companyId, period]
+    );
+    if (rRes.rows.length === 0) {
+      return res.json({ success: false, message: 'No payroll run found for this period. Calculate Run first.' });
+    }
+    const run = rRes.rows[0];
+    let nextStatus = null;
+    if (action === 'approve') {
+      if (run.status !== 'calculated') return res.json({ success: false, message: `Cannot approve run from "${run.status}".` });
+      nextStatus = 'approved';
+    } else if (action === 'lock') {
+      if (!['calculated', 'approved'].includes(run.status)) {
+        return res.json({ success: false, message: `Cannot lock run from "${run.status}".` });
+      }
+      nextStatus = 'locked';
+    } else if (action === 'reopen') {
+      if (!String(reason || '').trim()) {
+        return res.json({ success: false, message: 'A reason is required to reopen a locked payroll run.' });
+      }
+      if (!['approved', 'locked'].includes(run.status)) {
+        return res.json({ success: false, message: `Run is already "${run.status}".` });
+      }
+      nextStatus = 'calculated';
+    } else {
+      return res.json({ success: false, message: 'Invalid run action.' });
+    }
+
+    const upd = await query(
+      `UPDATE public.payroll_runs
+          SET status = $1,
+              approved_by = CASE WHEN $1 = 'approved' THEN $2 ELSE approved_by END,
+              approved_at = CASE WHEN $1 = 'approved' THEN NOW() ELSE approved_at END,
+              released_at = CASE WHEN $1 = 'locked' THEN NOW() ELSE released_at END,
+              version = CASE WHEN $3 = 'reopen' THEN version + 1 ELSE version END,
+              updated_at = NOW()
+        WHERE id = $4 RETURNING *`,
+      [nextStatus, req.auth.userId, action, run.id]
+    );
+
+    if (nextStatus === 'locked') {
+      const sumRes = await query(
+        `SELECT COUNT(*)::int AS headcount,
+                COALESCE(SUM(gross_earnings), 0)::numeric AS total_gross,
+                COALESCE(SUM(net_payable), 0)::numeric AS total_net,
+                COALESCE(SUM(employer_payroll_cost), 0)::numeric AS total_employer_cost
+           FROM public.payroll_items WHERE payroll_run_id = $1`,
+        [run.id]
+      );
+      await query(
+        `INSERT INTO public.paynote_sync_log (id, company_id, source_type, source_id, revision, payload, status)
+         VALUES ($1,$2,'payroll',$3,$4,$5::jsonb,'pending')`,
+        [
+          crypto.randomUUID(),
+          req.access.companyId,
+          run.id,
+          upd.rows[0].version,
+          JSON.stringify({ period, ...sumRes.rows[0] }),
+        ]
+      );
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'payroll_run',
+      entityId: run.id,
+      action: `PAYROLL_RUN_${action.toUpperCase()}`,
+      oldValue: { status: run.status },
+      newValue: { status: nextStatus },
+      reason: reason || null,
+    });
+
+    res.json({ success: true, run: upd.rows[0] });
+  })
+);
+
+// Item detail + payment history
+payrollRouter.get(
+  '/items/:id/details',
+  asyncHandler(async (req, res) => {
+    const iRes = await query(
+      `SELECT p.*, r.name AS employee_name, r.department
+         FROM public.payroll_items p
+         LEFT JOIN public.employee_roster r ON r.company_id = p.company_id AND r.id = p.employee_id
+        WHERE p.id = $1 AND p.company_id = $2 LIMIT 1`,
+      [req.params.id, req.access.companyId]
+    );
+    if (iRes.rows.length === 0) return res.json({ success: false, message: 'Payroll item not found.' });
+    const item = iRes.rows[0];
+    if (!req.access.isAdmin && item.employee_id !== req.access.employeeId) {
+      return res.status(403).json({ success: false, message: 'Not authorised.' });
+    }
+    const payRes = await query(
+      'SELECT * FROM public.payroll_payments WHERE company_id = $1 AND payroll_item_id = $2 ORDER BY payment_date DESC, created_at DESC',
+      [req.access.companyId, item.id]
+    );
+    res.json({ success: true, item, payments: payRes.rows });
+  })
+);
+
+// Toggle payslip release for an employee item + notify
+payrollRouter.post(
+  '/items/:id/release',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const release = req.body?.release !== undefined ? Boolean(req.body.release) : true;
+    const upd = await query(
+      `UPDATE public.payroll_items
+          SET payslip_released = $1,
+              payslip_released_at = CASE WHEN $1 THEN NOW() ELSE NULL END,
+              updated_at = NOW()
+        WHERE id = $2 AND company_id = $3 RETURNING *`,
+      [release, req.params.id, req.access.companyId]
+    );
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Payroll item not found.' });
+    const item = upd.rows[0];
+
+    if (release) {
+      const target = await query(
+        'SELECT user_id FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+        [req.access.companyId, item.employee_id]
+      );
+      if (target.rows[0]?.user_id) {
+        await query(
+          `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+           VALUES ($1,$2,'payroll',$3,$4,'/dashboard/payroll')`,
+          [
+            crypto.randomUUID(),
+            target.rows[0].user_id,
+            `Payslip Released — ${item.period_month}`,
+            `Your payslip for ${item.period_month} is now available (${item.payment_status}).`,
+          ]
+        ).catch(() => {});
+      }
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'payroll_item',
+      entityId: item.id,
+      action: release ? 'PAYSLIP_RELEASED' : 'PAYSLIP_HIDDEN',
+    });
+    res.json({ success: true, item });
+  })
+);
+
 // Audited manual override before release (PDF p.12: retain calculated + revised + reason + actor)
 payrollRouter.post(
   '/items/:id/override',
@@ -264,11 +446,17 @@ payrollRouter.post(
       return res.json({ success: false, message: 'Override amount and reason are required.' });
     }
     const curRes = await query(
-      'SELECT * FROM public.payroll_items WHERE id = $1 AND company_id = $2 LIMIT 1',
+      `SELECT p.*, r.status AS run_status
+         FROM public.payroll_items p
+         JOIN public.payroll_runs r ON r.id = p.payroll_run_id
+        WHERE p.id = $1 AND p.company_id = $2 LIMIT 1`,
       [req.params.id, req.access.companyId]
     );
     if (curRes.rows.length === 0) return res.json({ success: false, message: 'Payroll item not found.' });
     const cur = curRes.rows[0];
+    if (cur.run_status === 'locked') {
+      return res.json({ success: false, message: 'Payroll run is locked. Reopen it with a reason before overriding.' });
+    }
     const nextNet = Math.max(0, Number(overrideAmount));
     const nextOut = Math.max(0, nextNet - Number(cur.paid_amount || 0));
 
@@ -372,6 +560,26 @@ payrollRouter.post(
     });
 
     if (result.error) return res.json({ success: false, message: result.error });
+
+    if (result.item.payment_status === 'paid') {
+      const target = await query(
+        'SELECT user_id FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+        [req.access.companyId, result.item.employee_id]
+      );
+      if (target.rows[0]?.user_id) {
+        await query(
+          `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+           VALUES ($1,$2,'payroll',$3,$4,'/dashboard/payroll')`,
+          [
+            crypto.randomUUID(),
+            target.rows[0].user_id,
+            `Salary Paid — ${result.item.period_month}`,
+            `Your salary for ${result.item.period_month} has been fully paid and your payslip is released.`,
+          ]
+        ).catch(() => {});
+      }
+    }
+
     res.json({ success: true, item: result.item });
   })
 );
