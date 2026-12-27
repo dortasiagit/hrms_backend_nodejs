@@ -21,7 +21,9 @@ homeRouter.get(
       attSitesRes,
       siteMembersRes,
       todayAttRes,
+      todayEventsRes,
       weekAttRes,
+      weekEventsRes,
       totpRes,
       passkeyRes,
       sessRes,
@@ -65,15 +67,25 @@ homeRouter.get(
           ORDER BY l.is_hq DESC, l.name ASC`,
         [companyId]
       ).catch(() => ({ rows: [] })),
-      query('SELECT employee_id, site, site_id, check_in, check_out FROM public.attendance_records WHERE company_id = $1 AND work_date = $2', [companyId, today]),
+      query('SELECT employee_id, site, site_id, check_in, check_out FROM public.attendance_records WHERE company_id = $1 AND work_date = $2::date', [companyId, today]),
       query(
-        `SELECT work_date::text AS date, COUNT(DISTINCT employee_id)::int AS present
+        `SELECT employee_id, site_name AS site, site_id, clock_in_at AS check_in, clock_out_at AS check_out, mode, source
+           FROM public.attendance_events
+          WHERE company_id = $1 AND work_date = $2::date AND clock_in_at IS NOT NULL`,
+        [companyId, today]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT work_date::text AS date, employee_id
            FROM public.attendance_records
-          WHERE company_id = $1 AND work_date >= CURRENT_DATE - INTERVAL '6 days'
-          GROUP BY work_date
-          ORDER BY work_date ASC`,
+          WHERE company_id = $1 AND work_date >= CURRENT_DATE - INTERVAL '6 days'`,
         [companyId]
       ),
+      query(
+        `SELECT work_date::text AS date, employee_id
+           FROM public.attendance_events
+          WHERE company_id = $1 AND work_date >= CURRENT_DATE - INTERVAL '6 days' AND clock_in_at IS NOT NULL`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
       query("SELECT COUNT(*)::int AS cnt FROM auth.mfa_factors WHERE user_id = $1 AND factor_type = 'totp' AND status = 'verified'", [req.auth.userId]),
       query('SELECT COUNT(*)::int AS cnt FROM public.user_passkeys WHERE user_id = $1', [req.auth.userId]),
       query('SELECT COUNT(*)::int AS cnt FROM public.user_sessions WHERE user_id = $1 AND is_revoked = FALSE', [req.auth.userId]),
@@ -114,8 +126,17 @@ homeRouter.get(
         avatar: e.avatar || null,
       });
     }
+    // Merge web attendance_records + mobile attendance_events for today
+    const mergedTodayAtt = [...todayAttRes.rows, ...todayEventsRes.rows].sort((a, b) => {
+      const ta = new Date(a.check_out || a.check_in || 0).getTime();
+      const tb = new Date(b.check_out || b.check_in || 0).getTime();
+      return tb - ta;
+    });
     const personById = new Map(allPeople.map((p) => [p.id, p]));
-    const todayAttByEmp = new Map(todayAttRes.rows.map((a) => [a.employee_id, a]));
+    const todayAttByEmp = new Map();
+    for (const a of mergedTodayAtt) {
+      if (!todayAttByEmp.has(a.employee_id)) todayAttByEmp.set(a.employee_id, a);
+    }
 
     // Assigned sites per employee
     const sitesByEmp = new Map();
@@ -181,13 +202,17 @@ homeRouter.get(
     // Live sites with checked-in count AND assigned employees
     const liveSites = locRes.rows.map((loc) => {
       const attSite = attSiteByLoc.get(loc.id);
-      const activeCount = todayAttRes.rows.filter(
-        (a) =>
-          a.check_in &&
-          !a.check_out &&
-          ((attSite && String(a.site_id) === String(attSite.id)) ||
-            String(a.site || '').toLowerCase() === String(loc.name || '').toLowerCase())
-      ).length;
+      const activeCount = new Set(
+        mergedTodayAtt
+          .filter(
+            (a) =>
+              a.check_in &&
+              !a.check_out &&
+              ((attSite && String(a.site_id) === String(attSite.id)) ||
+                String(a.site || '').toLowerCase() === String(loc.name || '').toLowerCase())
+          )
+          .map((a) => a.employee_id)
+      ).size;
       const assignedEmployees = siteMembersRes.rows
         .filter((m) => String(m.location_id) === String(loc.id))
         .map((m) => {
@@ -219,8 +244,12 @@ homeRouter.get(
       };
     });
 
-    // Weekly attendance series (last 7 days)
-    const weekMap = new Map(weekAttRes.rows.map((r) => [r.date, r.present]));
+    // Weekly attendance series (last 7 days, web + mobile combined)
+    const weekSets = new Map();
+    for (const r of [...weekAttRes.rows, ...weekEventsRes.rows]) {
+      if (!weekSets.has(r.date)) weekSets.set(r.date, new Set());
+      weekSets.get(r.date).add(r.employee_id);
+    }
     const weeklyAttendance = [];
     for (let i = 6; i >= 0; i--) {
       const d = new Date();
@@ -229,19 +258,20 @@ homeRouter.get(
       weeklyAttendance.push({
         date: iso,
         label: d.toLocaleDateString('en-US', { weekday: 'short' }),
-        present: weekMap.get(iso) || 0,
+        present: weekSets.get(iso)?.size || 0,
         total: totalEmployees,
       });
     }
 
     // Recent activity
-    const recentActivity = todayAttRes.rows.length > 0
-      ? todayAttRes.rows.slice(0, 5).map((a) => {
+    const recentActivity = mergedTodayAtt.length > 0
+      ? mergedTodayAtt.slice(0, 5).map((a) => {
           const p = personById.get(a.employee_id);
+          const via = a.source ? ` (${String(a.source).toUpperCase()} ${String(a.mode || 'GPS').toUpperCase()})` : '';
           return {
             type: a.check_out ? 'check_out' : 'check_in',
             title: `${p?.name || a.employee_id} ${a.check_out ? 'punched out' : 'punched in'}`,
-            subtitle: a.site || 'Headquarters',
+            subtitle: `${a.site || 'Headquarters'}${via}`,
             timestamp: a.check_out || a.check_in,
           };
         })
@@ -259,7 +289,7 @@ homeRouter.get(
         logoUrl: req.company.logoUrl,
       },
       totalEmployees,
-      presentToday: todayAttRes.rows.length,
+      presentToday: new Set(mergedTodayAtt.filter((a) => a.check_in).map((a) => a.employee_id)).size,
       categories: Object.entries(categoryMap).map(([label, count]) => ({ label, count })),
       teams,
       liveSites,

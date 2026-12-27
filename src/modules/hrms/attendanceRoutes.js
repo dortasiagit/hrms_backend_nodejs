@@ -36,9 +36,11 @@ attendanceRouter.get(
   '/overview',
   asyncHandler(async (req, res) => {
     const companyId = req.company.companyId;
-    const today = req.query.date || new Date().toISOString().slice(0, 10);
+    const today = req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date))
+      ? String(req.query.date)
+      : new Date().toISOString().slice(0, 10);
 
-    const [sitesRes, membersRes, recordsRes, rosterRes] = await Promise.all([
+    const [sitesRes, membersRes, recordsRes, eventsRes, rosterRes] = await Promise.all([
       query(
         `SELECT s.*, l.name, l.address, l.city, l.country, l.latitude, l.longitude, l.is_hq
            FROM public.attendance_sites s
@@ -49,19 +51,82 @@ attendanceRouter.get(
       ),
       query('SELECT site_id, employee_id FROM public.attendance_site_members WHERE company_id = $1', [companyId]),
       query(
-        `SELECT * FROM public.attendance_records
-          WHERE company_id = $1 AND work_date = $2
+        `SELECT company_id, employee_id, work_date::text AS work_date, check_in, check_out,
+                site, site_id, in_source, out_source, early_out, early_reason
+           FROM public.attendance_records
+          WHERE company_id = $1 AND work_date = $2::date
           ORDER BY check_in DESC NULLS LAST`,
         [companyId, today]
       ),
+      query(
+        `SELECT id, event_id, employee_id, site_id, site_name, work_date::text AS work_date,
+                mode, event_type, source, clock_in_at, clock_out_at,
+                in_latitude, in_longitude, out_latitude, out_longitude,
+                declared_hours, verification_status, flag_reasons
+           FROM public.attendance_events
+          WHERE company_id = $1 AND work_date = $2::date
+          ORDER BY COALESCE(clock_out_at, clock_in_at, server_received_at) DESC NULLS LAST`,
+        [companyId, today]
+      ).catch(() => ({ rows: [] })),
       query('SELECT id, name, role, avatar, department FROM public.employee_roster WHERE company_id = $1', [companyId]),
     ]);
 
     const rosterMap = new Map(rosterRes.rows.map((r) => [r.id, r]));
+    const siteNameMap = new Map(sitesRes.rows.map((s) => [String(s.id), s.name]));
+
+    // Merge web attendance_records + mobile attendance_events into one normalized timeline
+    const unified = [];
+    for (const r of recordsRes.rows) {
+      unified.push({
+        employeeId: r.employee_id,
+        siteId: r.site_id,
+        siteName: r.site || (r.site_id ? siteNameMap.get(String(r.site_id)) : null) || 'Headquarters',
+        workDate: r.work_date,
+        checkIn: r.check_in,
+        checkOut: r.check_out,
+        earlyOut: Boolean(r.early_out),
+        earlyReason: r.early_reason || null,
+        source: String(r.in_source || 'web').toUpperCase(),
+        mode: String(r.in_source || 'web').toUpperCase() === 'MOBILE' ? 'GPS' : 'WEB',
+        verificationStatus: 'accepted',
+        flagReasons: [],
+        eventId: null,
+      });
+    }
+    for (const e of eventsRes.rows) {
+      if (!e.clock_in_at && !e.clock_out_at) continue;
+      unified.push({
+        employeeId: e.employee_id,
+        siteId: e.site_id,
+        siteName: e.site_name || (e.site_id ? siteNameMap.get(String(e.site_id)) : null) || 'Site',
+        workDate: e.work_date,
+        checkIn: e.clock_in_at,
+        checkOut: e.clock_out_at,
+        earlyOut: false,
+        earlyReason: null,
+        source: String(e.source || 'MOBILE').toUpperCase(),
+        mode: String(e.mode || 'GPS').toUpperCase(),
+        verificationStatus: e.verification_status || 'accepted',
+        flagReasons: Array.isArray(e.flag_reasons) ? e.flag_reasons : [],
+        eventId: e.event_id || e.id,
+      });
+    }
+
+    unified.sort((a, b) => {
+      const ta = new Date(a.checkOut || a.checkIn || 0).getTime();
+      const tb = new Date(b.checkOut || b.checkIn || 0).getTime();
+      return tb - ta;
+    });
+
     const sites = sitesRes.rows.map((s) => {
       const assignedIds = membersRes.rows.filter((m) => m.site_id === s.id).map((m) => m.employee_id);
-      const checkedIn = recordsRes.rows.filter((r) => r.site_id === s.id && r.check_in);
-      const active = checkedIn.filter((r) => !r.check_out);
+      const siteRows = unified.filter(
+        (r) =>
+          (r.siteId && String(r.siteId) === String(s.id)) ||
+          String(r.siteName || '').toLowerCase() === String(s.name || '').toLowerCase()
+      );
+      const presentSet = new Set(siteRows.filter((r) => r.checkIn).map((r) => r.employeeId));
+      const activeSet = new Set(siteRows.filter((r) => r.checkIn && !r.checkOut).map((r) => r.employeeId));
       return {
         id: s.id,
         locationId: s.location_id,
@@ -80,35 +145,43 @@ attendanceRouter.get(
         managerEmployeeId: s.manager_employee_id,
         assignedCount: assignedIds.length,
         assignedEmployeeIds: assignedIds,
-        presentCount: checkedIn.length,
-        activeCount: active.length,
+        presentCount: presentSet.size,
+        activeCount: activeSet.size,
       };
     });
 
-    const recentClocks = recordsRes.rows.map((r) => {
-      const emp = rosterMap.get(r.employee_id);
+    const recentClocks = unified.map((r) => {
+      const emp = rosterMap.get(r.employeeId);
       return {
-        employeeId: r.employee_id,
-        employeeName: emp?.name || (r.employee_id === 'EMP-001' ? 'Administrator' : r.employee_id),
+        employeeId: r.employeeId,
+        employeeName: emp?.name || (r.employeeId === 'EMP-001' ? 'Administrator' : r.employeeId),
         employeeRole: emp?.role || '',
         avatar: emp?.avatar || null,
-        siteId: r.site_id,
-        siteName: r.site || 'Headquarters',
-        workDate: r.work_date,
-        checkIn: r.check_in,
-        checkOut: r.check_out,
-        earlyOut: Boolean(r.early_out),
-        earlyReason: r.early_reason,
+        siteId: r.siteId,
+        siteName: r.siteName,
+        workDate: r.workDate,
+        checkIn: r.checkIn,
+        checkOut: r.checkOut,
+        earlyOut: r.earlyOut,
+        earlyReason: r.earlyReason,
+        source: r.source,
+        mode: r.mode,
+        verificationStatus: r.verificationStatus,
+        flagReasons: r.flagReasons,
+        eventId: r.eventId,
       };
     });
+
+    const totalPresent = new Set(unified.filter((r) => r.checkIn).map((r) => r.employeeId)).size;
+    const totalActive = new Set(unified.filter((r) => r.checkIn && !r.checkOut).map((r) => r.employeeId)).size;
 
     res.json({
       success: true,
       date: today,
       sites,
       recentClocks,
-      totalPresent: recordsRes.rows.filter((r) => r.check_in).length,
-      totalActive: recordsRes.rows.filter((r) => r.check_in && !r.check_out).length,
+      totalPresent,
+      totalActive,
     });
   })
 );
