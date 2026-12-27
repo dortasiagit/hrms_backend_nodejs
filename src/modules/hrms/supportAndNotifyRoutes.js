@@ -6,7 +6,7 @@ import { query } from '../../db/pool.js';
 import { env } from '../../config/env.js';
 import { asyncHandler } from '../../middleware/errors.js';
 import { requireAuth, requireMfa, requireCompany, requireAdmin, getActiveCompany } from '../../middleware/auth.js';
-import { attachAccessContext, requireHrAdmin, writeAudit } from '../v2/rbac.js';
+import { attachAccessContext, requireHrAdmin, logAudit } from '../v2/rbac.js';
 import {
   saveStorageFile,
   readStorageFile,
@@ -266,7 +266,7 @@ notificationsRouter.post(
       );
     }
 
-    await writeAudit({
+    await logAudit({
       companyId,
       actorUserId: req.auth.userId,
       actorRole: req.access.role,
