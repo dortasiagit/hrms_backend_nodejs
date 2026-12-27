@@ -596,14 +596,35 @@ claimsRouter.get(
     if (req.access.isExternalSupervisor) return res.status(403).json({ success: false, message: 'Not authorised.' });
     const rows = req.access.isAdmin
       ? await query(
-          `SELECT c.*, r.name AS employee_name
+          `SELECT c.id, c.company_id, c.employee_id, c.submitted_by_user_id, c.category,
+                  c.amount, c.currency, c.project_code, c.description, c.receipt_file_id,
+                  c.claim_date::text AS claim_date, c.status, c.reviewed_by, c.reviewed_at,
+                  c.review_note, c.payment_reference, c.created_at,
+                  CASE
+                    WHEN c.employee_id = 'EMP-001' THEN COALESCE(
+                      (SELECT COALESCE(pr.full_name, split_part(u.email, '@', 1))
+                         FROM public.company_memberships cm
+                         JOIN auth.users u ON u.id = cm.user_id
+                         LEFT JOIN public.profiles pr ON pr.id = u.id
+                        WHERE cm.company_id = c.company_id AND lower(cm.role) IN ('owner', 'admin', 'administrator')
+                        ORDER BY cm.created_at ASC LIMIT 1),
+                      'Administrator'
+                    )
+                    ELSE r.name
+                  END AS employee_name
              FROM public.expense_claims c
              LEFT JOIN public.employee_roster r ON r.company_id = c.company_id AND r.id = c.employee_id
             WHERE c.company_id = $1 ORDER BY c.created_at DESC`,
           [req.access.companyId]
         )
       : await query(
-          'SELECT * FROM public.expense_claims WHERE company_id = $1 AND employee_id = $2 ORDER BY created_at DESC',
+          `SELECT id, company_id, employee_id, submitted_by_user_id, category,
+                  amount, currency, project_code, description, receipt_file_id,
+                  claim_date::text AS claim_date, status, reviewed_by, reviewed_at,
+                  review_note, payment_reference, created_at
+             FROM public.expense_claims
+            WHERE company_id = $1 AND employee_id = $2
+            ORDER BY created_at DESC`,
           [req.access.companyId, req.access.employeeId]
         );
     res.json({ success: true, claims: rows.rows });
@@ -614,31 +635,70 @@ claimsRouter.post(
   '/',
   asyncHandler(async (req, res) => {
     const b = req.body || {};
-    const empId = req.access.employeeId;
+    const empId = req.access.isAdmin && b.employeeId ? String(b.employeeId).trim() : req.access.employeeId;
     if (!empId) return res.status(403).json({ success: false, message: 'Employee profile required.' });
     const amount = Number(b.amount);
     if (!Number.isFinite(amount) || amount <= 0) {
       return res.json({ success: false, message: 'Claim amount must be greater than zero.' });
     }
+    const category = String(b.category || 'Transport').trim() || 'Transport';
+    const currency = String(b.currency || 'SGD').toUpperCase().slice(0, 6);
+    const claimDate = String(b.claimDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
+
     const ins = await query(
       `INSERT INTO public.expense_claims
         (id, company_id, employee_id, submitted_by_user_id, category, amount, currency, project_code, description, receipt_file_id, claim_date)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::date)
+       RETURNING id, company_id, employee_id, submitted_by_user_id, category,
+                 amount, currency, project_code, description, receipt_file_id,
+                 claim_date::text AS claim_date, status, created_at`,
       [
         crypto.randomUUID(),
         req.access.companyId,
         empId,
         req.auth.userId,
-        b.category || 'Transport',
+        category,
         amount,
-        b.currency || 'SGD',
-        b.projectCode || null,
-        b.description || null,
+        currency,
+        b.projectCode ? String(b.projectCode).trim() : null,
+        b.description ? String(b.description).trim() : null,
         b.receiptFileId || null,
-        b.claimDate || new Date().toISOString().slice(0, 10),
+        claimDate,
       ]
     );
-    res.json({ success: true, claim: ins.rows[0] });
+
+    const claim = ins.rows[0];
+    // Notify company HR/Admins
+    const admins = await query(
+      `SELECT DISTINCT user_id FROM public.company_memberships
+        WHERE company_id = $1 AND lower(role) IN ('owner', 'admin', 'administrator')`,
+      [req.access.companyId]
+    ).catch(() => ({ rows: [] }));
+    for (const adm of admins.rows) {
+      await query(
+        `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+         VALUES ($1,$2,'claim',$3,$4,'/dashboard/approvals?tab=claims')`,
+        [
+          crypto.randomUUID(),
+          adm.user_id,
+          `New Expense Claim — ${category}`,
+          `${empId} submitted a ${currency} ${amount.toFixed(2)} ${category} claim (${claimDate}).`,
+        ]
+      ).catch(() => {});
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'expense_claim',
+      entityId: claim.id,
+      action: 'CLAIM_SUBMITTED',
+      newValue: { employeeId: empId, category, amount, currency, claimDate },
+      reason: claim.description || null,
+    });
+
+    res.json({ success: true, claim });
   })
 );
 
@@ -655,17 +715,63 @@ claimsRouter.post(
       req.access.companyId,
     ]);
     if (existing.rows.length === 0) return res.json({ success: false, message: 'Claim not found.' });
-    if (existing.rows[0].submitted_by_user_id === req.auth.userId && decision === 'approved') {
+    const cur = existing.rows[0];
+    if (cur.submitted_by_user_id === req.auth.userId && decision === 'approved') {
       return res.status(403).json({ success: false, message: 'Self-approval of claims is not permitted.' });
+    }
+    if (decision === 'paid' && cur.status !== 'approved') {
+      return res.json({ success: false, message: 'Only approved claims can be marked as paid.' });
+    }
+    if (['approved', 'rejected'].includes(decision) && cur.status !== 'pending') {
+      return res.json({ success: false, message: `Claim is already ${cur.status}.` });
     }
 
     const upd = await query(
       `UPDATE public.expense_claims
-          SET status = $1, reviewed_by = $2, reviewed_at = NOW(), review_note = $3, payment_reference = COALESCE($4, payment_reference)
-        WHERE id = $5 RETURNING *`,
+          SET status = $1,
+              reviewed_by = $2,
+              reviewed_at = NOW(),
+              review_note = COALESCE($3, review_note),
+              payment_reference = COALESCE($4, payment_reference)
+        WHERE id = $5
+        RETURNING id, company_id, employee_id, category, amount, currency, project_code,
+                  description, receipt_file_id, claim_date::text AS claim_date, status,
+                  reviewed_by, reviewed_at, review_note, payment_reference, created_at`,
       [decision, req.auth.userId, note || null, paymentReference || null, req.params.id]
     );
-    res.json({ success: true, claim: upd.rows[0] });
+    const updated = upd.rows[0];
+
+    // Notify employee
+    const target = await query(
+      'SELECT user_id FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+      [req.access.companyId, updated.employee_id]
+    ).catch(() => ({ rows: [] }));
+    if (target.rows[0]?.user_id) {
+      await query(
+        `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+         VALUES ($1,$2,'claim',$3,$4,'/dashboard/claims')`,
+        [
+          crypto.randomUUID(),
+          target.rows[0].user_id,
+          `Claim ${decision.charAt(0).toUpperCase() + decision.slice(1)} — ${updated.category}`,
+          `Your ${updated.currency} ${Number(updated.amount).toFixed(2)} ${updated.category} claim was marked ${decision}.${note ? ` Note: ${note}` : ''}`,
+        ]
+      ).catch(() => {});
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'expense_claim',
+      entityId: updated.id,
+      action: `CLAIM_${decision.toUpperCase()}`,
+      oldValue: { status: cur.status },
+      newValue: { status: decision, paymentReference: updated.payment_reference },
+      reason: note || null,
+    });
+
+    res.json({ success: true, claim: updated });
   })
 );
 
