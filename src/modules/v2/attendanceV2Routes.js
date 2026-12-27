@@ -619,16 +619,53 @@ supervisorRouter.get(
   '/',
   requireHrAdmin,
   asyncHandler(async (req, res) => {
+    const [rows, pendingRes] = await Promise.all([
+      query(
+        `SELECT s.*, l.name AS site_name
+           FROM public.external_supervisor_scopes s
+           LEFT JOIN public.attendance_sites a ON a.id = s.site_id
+           LEFT JOIN public.company_locations l ON l.id = a.location_id
+          WHERE s.company_id = $1
+          ORDER BY s.created_at DESC`,
+        [req.access.companyId]
+      ),
+      query(
+        `SELECT COUNT(*)::int AS cnt FROM public.attendance_events
+          WHERE company_id = $1 AND verification_status IN ('supervisor_pending', 'needs_review')`,
+        [req.access.companyId]
+      ).catch(() => ({ rows: [{ cnt: 0 }] })),
+    ]);
+    res.json({
+      success: true,
+      supervisors: rows.rows,
+      pendingCertificationCount: pendingRes.rows[0]?.cnt || 0,
+    });
+  })
+);
+
+// List attendance events awaiting or finished supervisor certification (scoped for external supervisors)
+supervisorRouter.get(
+  '/certifications',
+  requireSupervisorOrAdmin,
+  asyncHandler(async (req, res) => {
     const rows = await query(
-      `SELECT s.*, l.name AS site_name
-         FROM public.external_supervisor_scopes s
-         LEFT JOIN public.attendance_sites a ON a.id = s.site_id
-         LEFT JOIN public.company_locations l ON l.id = a.location_id
-        WHERE s.company_id = $1
-        ORDER BY s.created_at DESC`,
+      `SELECT e.id, e.employee_id, r.name AS employee_name, e.site_id, e.site_name,
+              e.work_date, e.mode, e.clock_in_at, e.clock_out_at,
+              e.declared_hours, e.certified_hours, e.verification_status,
+              e.certification_note, e.certified_at, e.is_locked
+         FROM public.attendance_events e
+         LEFT JOIN public.employee_roster r ON r.company_id = e.company_id AND r.id = e.employee_id
+        WHERE e.company_id = $1
+        ORDER BY
+          CASE WHEN e.verification_status IN ('supervisor_pending', 'needs_review') THEN 0 ELSE 1 END,
+          e.work_date DESC, e.server_received_at DESC
+        LIMIT 200`,
       [req.access.companyId]
     );
-    res.json({ success: true, supervisors: rows.rows });
+    const events = req.access.isAdmin
+      ? rows.rows
+      : rows.rows.filter((ev) => canSupervisorAccess(req.access, ev.employee_id, ev.site_id));
+    res.json({ success: true, events });
   })
 );
 
@@ -638,20 +675,27 @@ supervisorRouter.post(
   asyncHandler(async (req, res) => {
     const { name, email, tempPassword, clientName, projectCode, siteId, assignedWorkerIds, validFrom, validTo } = req.body || {};
     const cleanEmail = String(email || '').trim().toLowerCase();
-    if (!cleanEmail || !clientName) {
-      return res.json({ success: false, message: 'Email and client name are required.' });
+    if (!cleanEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+      return res.json({ success: false, message: 'A valid supervisor email is required.' });
+    }
+    if (!String(clientName || '').trim()) {
+      return res.json({ success: false, message: 'Client name is required.' });
+    }
+    if (tempPassword && String(tempPassword).length < 8) {
+      return res.json({ success: false, message: 'Password must be at least 8 characters.' });
     }
 
     const generated = tempPassword && String(tempPassword).length >= 8
       ? String(tempPassword)
       : `Sup!${crypto.randomBytes(6).toString('base64url')}`;
 
-    let user = await findUserByEmail(cleanEmail);
+    const existingUser = await findUserByEmail(cleanEmail);
+    const pwdHash = await hashPassword(generated);
+
     const scope = await withTransaction(async (client) => {
-      let userId = user?.id;
+      let userId = existingUser?.id;
       if (!userId) {
         userId = crypto.randomUUID();
-        const pwdHash = await hashPassword(generated);
         await client.query(
           `INSERT INTO auth.users (id, aud, role, email, encrypted_password, email_confirmed_at, raw_app_meta_data, raw_user_meta_data)
            VALUES ($1, 'authenticated', 'authenticated', $2, $3, NOW(), $4::jsonb, $5::jsonb)`,
@@ -660,12 +704,17 @@ supervisorRouter.post(
             cleanEmail,
             pwdHash,
             JSON.stringify({ provider: 'email', externalSupervisor: true }),
-            JSON.stringify({ full_name: name || cleanEmail }),
+            JSON.stringify({ full_name: String(name || cleanEmail).trim() }),
           ]
         );
         await client.query(
           `INSERT INTO public.profiles (id, full_name, is_onboarded) VALUES ($1, $2, TRUE) ON CONFLICT (id) DO NOTHING`,
-          [userId, name || cleanEmail]
+          [userId, String(name || cleanEmail).trim()]
+        );
+      } else if (tempPassword) {
+        await client.query(
+          'UPDATE auth.users SET encrypted_password = $1, email_confirmed_at = COALESCE(email_confirmed_at, NOW()), updated_at = NOW() WHERE id = $2',
+          [pwdHash, userId]
         );
       }
 
@@ -678,10 +727,10 @@ supervisorRouter.post(
           crypto.randomUUID(),
           req.access.companyId,
           userId,
-          name || cleanEmail,
+          String(name || cleanEmail).trim(),
           cleanEmail,
-          clientName,
-          projectCode || null,
+          String(clientName).trim(),
+          projectCode ? String(projectCode).trim() : null,
           siteId || null,
           JSON.stringify(Array.isArray(assignedWorkerIds) ? assignedWorkerIds : []),
           validFrom || new Date().toISOString().slice(0, 10),
@@ -699,10 +748,85 @@ supervisorRouter.post(
       entityType: 'external_supervisor',
       entityId: scope.id,
       action: 'SUPERVISOR_CREATED',
-      newValue: { email: cleanEmail, clientName, siteId },
+      newValue: { email: cleanEmail, clientName, siteId: siteId || null, projectCode: projectCode || null },
     });
 
-    res.json({ success: true, supervisor: scope });
+    const passwordShown = !existingUser || Boolean(tempPassword) ? generated : null;
+    res.json({
+      success: true,
+      supervisor: scope,
+      credentials: {
+        email: cleanEmail,
+        temporaryPassword: passwordShown,
+        existingAccount: Boolean(existingUser && !tempPassword),
+      },
+    });
+  })
+);
+
+supervisorRouter.put(
+  '/:id',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const { name, clientName, projectCode, siteId, assignedWorkerIds, validFrom, validTo, tempPassword } = req.body || {};
+    if (tempPassword && String(tempPassword).length < 8) {
+      return res.json({ success: false, message: 'Password must be at least 8 characters.' });
+    }
+
+    const upd = await query(
+      `UPDATE public.external_supervisor_scopes
+          SET supervisor_name = COALESCE($1, supervisor_name),
+              client_name = COALESCE($2, client_name),
+              project_code = $3,
+              site_id = $4,
+              assigned_worker_ids = $5::jsonb,
+              valid_from = COALESCE($6::date, valid_from),
+              valid_to = $7::date,
+              updated_at = NOW()
+        WHERE id = $8 AND company_id = $9
+        RETURNING *`,
+      [
+        name ? String(name).trim() : null,
+        clientName ? String(clientName).trim() : null,
+        projectCode ? String(projectCode).trim() : null,
+        siteId || null,
+        JSON.stringify(Array.isArray(assignedWorkerIds) ? assignedWorkerIds : []),
+        validFrom || null,
+        validTo || null,
+        req.params.id,
+        req.access.companyId,
+      ]
+    );
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Supervisor not found.' });
+    const scope = upd.rows[0];
+
+    let newTempPassword = null;
+    if (tempPassword) {
+      const hash = await hashPassword(String(tempPassword));
+      await query('UPDATE auth.users SET encrypted_password = $1, updated_at = NOW() WHERE id = $2', [
+        hash,
+        scope.user_id,
+      ]);
+      newTempPassword = String(tempPassword);
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'external_supervisor',
+      entityId: scope.id,
+      action: 'SUPERVISOR_UPDATED',
+      newValue: { siteId: scope.site_id, projectCode: scope.project_code, passwordReset: Boolean(newTempPassword) },
+    });
+
+    res.json({
+      success: true,
+      supervisor: scope,
+      ...(newTempPassword
+        ? { credentials: { email: scope.supervisor_email, temporaryPassword: newTempPassword } }
+        : {}),
+    });
   })
 );
 
@@ -711,15 +835,45 @@ supervisorRouter.post(
   requireHrAdmin,
   asyncHandler(async (req, res) => {
     const upd = await query(
-      'UPDATE public.external_supervisor_scopes SET is_active = FALSE, updated_at = NOW() WHERE id = $1 AND company_id = $2 RETURNING user_id',
+      'UPDATE public.external_supervisor_scopes SET is_active = FALSE, updated_at = NOW() WHERE id = $1 AND company_id = $2 RETURNING id, user_id, supervisor_email',
       [req.params.id, req.access.companyId]
     );
-    if (upd.rows.length > 0) {
-      await query('UPDATE public.user_sessions SET is_revoked = TRUE WHERE user_id = $1', [upd.rows[0].user_id]);
-      await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
-        upd.rows[0].user_id,
-      ]);
-    }
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Supervisor not found.' });
+    await query('UPDATE public.user_sessions SET is_revoked = TRUE WHERE user_id = $1', [upd.rows[0].user_id]);
+    await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [
+      upd.rows[0].user_id,
+    ]);
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'external_supervisor',
+      entityId: upd.rows[0].id,
+      action: 'SUPERVISOR_REVOKED',
+      newValue: { email: upd.rows[0].supervisor_email },
+    });
+    res.json({ success: true });
+  })
+);
+
+supervisorRouter.post(
+  '/:id/reactivate',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const upd = await query(
+      'UPDATE public.external_supervisor_scopes SET is_active = TRUE, updated_at = NOW() WHERE id = $1 AND company_id = $2 RETURNING id, supervisor_email',
+      [req.params.id, req.access.companyId]
+    );
+    if (upd.rows.length === 0) return res.json({ success: false, message: 'Supervisor not found.' });
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'external_supervisor',
+      entityId: upd.rows[0].id,
+      action: 'SUPERVISOR_REACTIVATED',
+      newValue: { email: upd.rows[0].supervisor_email },
+    });
     res.json({ success: true });
   })
 );
