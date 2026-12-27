@@ -105,36 +105,77 @@ departmentsRouter.post(
   requireAdmin,
   asyncHandler(async (req, res) => {
     const b = req.body || {};
-    if (!String(b.name || '').trim()) return res.json({ success: false, message: 'Department name is required.' });
+    const name = String(b.name || '').trim();
+    if (!name) return res.json({ success: false, message: 'Department name is required.' });
+
+    const departmentType = String(b.departmentType || 'MAIN').toUpperCase() === 'BRANCH' ? 'BRANCH' : 'MAIN';
+    const parentDepartmentId = departmentType === 'BRANCH' ? (b.parentDepartmentId || null) : null;
+    if (departmentType === 'BRANCH' && !parentDepartmentId) {
+      return res.json({
+        success: false,
+        message: 'Please select a parent MAIN department for a BRANCH department.',
+      });
+    }
+
+    const code = String(b.code || name.toUpperCase().replace(/[^A-Z0-9]+/g, '').slice(0, 6) || 'DEPT')
+      .trim()
+      .slice(0, 30);
+    if (!code) return res.json({ success: false, message: 'Department code is required.' });
+
+    const paletteIndex = Math.max(0, Math.min(24, Number(b.paletteIndex ?? 1) || 0));
+    const iconName = String(b.iconName || 'layers').trim() || 'layers';
+    const defaultLogoIcon = {
+      bg: '#EFF6FF',
+      icon: iconName,
+      color: '#026CE7',
+      border: '#BFDBFE',
+      palette_index: paletteIndex,
+    };
+    const logoIcon = b.logoIcon && typeof b.logoIcon === 'object' ? b.logoIcon : defaultLogoIcon;
+
     const id = crypto.randomUUID();
     const orgId = req.company.companyId;
 
-    const ins = await query(
-      `INSERT INTO public.departments
-        (id, organization_id, department_type, name, department_code, parent_department_id,
-         department_lead_id, lead_name, lead_role, lead_avatar, lead_email, formation_date,
-         description, status, icon_name, logo_icon, palette_index)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'active',$14,$15,$16)
-       RETURNING *`,
-      [
-        id,
-        orgId,
-        b.departmentType || 'MAIN',
-        String(b.name).trim(),
-        b.code || String(b.name).trim().toUpperCase().slice(0, 6),
-        b.parentDepartmentId || null,
-        b.leadId || null,
-        b.leadName || null,
-        b.leadRole || null,
-        b.leadAvatar || null,
-        b.leadEmail || null,
-        b.formationDate || new Date().toISOString().slice(0, 10),
-        b.description || '',
-        b.iconName || 'Building02Icon',
-        b.logoIcon || null,
-        Number(b.paletteIndex || 0),
-      ]
-    );
+    let ins;
+    try {
+      ins = await query(
+        `INSERT INTO public.departments
+          (id, organization_id, department_type, name, department_code, parent_department_id,
+           department_lead_id, lead_name, lead_role, lead_avatar, lead_email, formation_date,
+           description, status, icon_name, logo_icon, palette_index)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,'active',$14,$15::jsonb,$16)
+         RETURNING *`,
+        [
+          id,
+          orgId,
+          departmentType,
+          name,
+          code,
+          parentDepartmentId,
+          b.leadId || null,
+          b.leadName || null,
+          b.leadRole || null,
+          b.leadAvatar || null,
+          b.leadEmail || null,
+          b.formationDate || new Date().toISOString().slice(0, 10),
+          b.description || '',
+          iconName,
+          JSON.stringify(logoIcon),
+          paletteIndex,
+        ]
+      );
+    } catch (err) {
+      if (err.code === '23505') {
+        return res.json({
+          success: false,
+          message: `Department code "${code}" already exists. Please use a different code.`,
+        });
+      }
+      if (err.code === '23514' || err.code === '23503') {
+        return res.json({ success: false, message: err.message });
+      }
+      throw err;
+    }
 
     if (Array.isArray(b.jobRoles)) {
       for (const title of b.jobRoles) {
@@ -149,7 +190,7 @@ departmentsRouter.post(
     await query(
       `INSERT INTO public.department_audit_logs (id, organization_id, department_id, user_id, action, details)
        VALUES ($1,$2,$3,$4,'CREATE_DEPARTMENT',$5::jsonb)`,
-      [crypto.randomUUID(), orgId, id, req.auth.userId, JSON.stringify({ name: b.name })]
+      [crypto.randomUUID(), orgId, id, req.auth.userId, JSON.stringify({ name, code, departmentType })]
     );
 
     res.json({ success: true, department: mapDepartment(ins.rows[0]) });
