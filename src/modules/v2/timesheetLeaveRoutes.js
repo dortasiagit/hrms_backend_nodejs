@@ -18,7 +18,20 @@ timesheetRouter.get(
     const period = req.query.period ? String(req.query.period) : null;
     if (req.access.isAdmin) {
       const rows = await query(
-        `SELECT t.*, r.name AS employee_name, r.department
+        `SELECT t.*,
+                CASE
+                  WHEN t.employee_id = 'EMP-001' THEN COALESCE(
+                    (SELECT COALESCE(p.full_name, split_part(u.email, '@', 1))
+                       FROM public.company_memberships cm
+                       JOIN auth.users u ON u.id = cm.user_id
+                       LEFT JOIN public.profiles p ON p.id = u.id
+                      WHERE cm.company_id = t.company_id AND lower(cm.role) IN ('owner', 'admin', 'administrator')
+                      ORDER BY cm.created_at ASC LIMIT 1),
+                    'Administrator'
+                  )
+                  ELSE r.name
+                END AS employee_name,
+                CASE WHEN t.employee_id = 'EMP-001' THEN 'Executive' ELSE r.department END AS department
            FROM public.monthly_timesheets t
            LEFT JOIN public.employee_roster r ON r.company_id = t.company_id AND r.id = t.employee_id
           WHERE t.company_id = $1 AND ($2::text IS NULL OR t.period_month = $2)
@@ -40,7 +53,39 @@ timesheetRouter.get(
   })
 );
 
-// Generate/refresh monthly timesheets from authoritative attendance_events + leave_requests
+// Detail view: includes amendment version history + Paynote sync status
+timesheetRouter.get(
+  '/:id/details',
+  asyncHandler(async (req, res) => {
+    const tRes = await query(
+      'SELECT * FROM public.monthly_timesheets WHERE id = $1 AND company_id = $2 LIMIT 1',
+      [req.params.id, req.access.companyId]
+    );
+    if (tRes.rows.length === 0) return res.json({ success: false, message: 'Timesheet not found.' });
+    const ts = tRes.rows[0];
+    if (!req.access.isAdmin && ts.employee_id !== req.access.employeeId) {
+      return res.status(403).json({ success: false, message: 'Not authorised.' });
+    }
+    const [amends, syncs] = await Promise.all([
+      query(
+        'SELECT * FROM public.timesheet_amendments WHERE company_id = $1 AND timesheet_id = $2 ORDER BY version DESC',
+        [req.access.companyId, ts.id]
+      ),
+      query(
+        'SELECT id, source_type, revision, status, error_message, created_at FROM public.paynote_sync_log WHERE company_id = $1 AND source_id = $2 ORDER BY created_at DESC LIMIT 10',
+        [req.access.companyId, ts.id]
+      ),
+    ]);
+    res.json({
+      success: true,
+      timesheet: ts,
+      amendments: amends.rows,
+      syncLogs: syncs.rows,
+    });
+  })
+);
+
+// Generate/refresh monthly timesheets from authoritative attendance_events + web attendance_records + leave_requests
 timesheetRouter.post(
   '/generate',
   requireHrAdmin,
@@ -53,8 +98,10 @@ timesheetRouter.post(
     const start = `${period}-01`;
     const endDateObj = new Date(Number(period.slice(0, 4)), Number(period.slice(5, 7)), 0);
     const end = `${period}-${String(endDateObj.getDate()).padStart(2, '0')}`;
+    const startMs = new Date(`${start}T00:00:00Z`).getTime();
+    const endMs = new Date(`${end}T00:00:00Z`).getTime();
 
-    const [roster, events, leaves] = await Promise.all([
+    const [roster, events, webRecs, leaves] = await Promise.all([
       query('SELECT id FROM public.employee_roster WHERE company_id = $1', [companyId]),
       query(
         `SELECT * FROM public.attendance_events
@@ -62,21 +109,43 @@ timesheetRouter.post(
         [companyId, start, end]
       ),
       query(
-        `SELECT employee_id, COALESCE(SUM(total_days), 0)::numeric AS days
+        `SELECT employee_id, work_date, site, check_in, check_out, early_out
+           FROM public.attendance_records
+          WHERE company_id = $1 AND work_date >= $2::date AND work_date <= $3::date`,
+        [companyId, start, end]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT employee_id, start_date, end_date
            FROM public.leave_requests
           WHERE company_id = $1 AND status = 'approved'
-            AND start_date >= $2::date AND start_date <= $3::date
-          GROUP BY employee_id`,
+            AND start_date <= $3::date AND end_date >= $2::date`,
         [companyId, start, end]
       ),
     ]);
 
-    const leaveMap = new Map(leaves.rows.map((l) => [l.employee_id, Number(l.days)]));
+    // Exact overlapping approved leave days inside the selected month
+    const leaveMap = new Map();
+    for (const l of leaves.rows) {
+      const ls = new Date(`${String(l.start_date).slice(0, 10)}T00:00:00Z`).getTime();
+      const le = new Date(`${String(l.end_date).slice(0, 10)}T00:00:00Z`).getTime();
+      const overlapStart = Math.max(startMs, ls);
+      const overlapEnd = Math.min(endMs, le);
+      if (overlapEnd >= overlapStart) {
+        const d = Math.round((overlapEnd - overlapStart) / 86400000) + 1;
+        leaveMap.set(l.employee_id, (leaveMap.get(l.employee_id) || 0) + d);
+      }
+    }
+
     const empIds = [...new Set(['EMP-001', ...roster.rows.map((r) => r.id)])];
     const generated = [];
 
     for (const empId of empIds) {
       const myEvents = events.rows.filter((e) => e.employee_id === empId);
+      const eventDates = new Set(myEvents.map((e) => String(e.work_date).slice(0, 10)));
+      const myWebRecs = webRecs.rows.filter(
+        (r) => r.employee_id === empId && !eventDates.has(String(r.work_date).slice(0, 10))
+      );
+
       let declared = 0;
       let certified = 0;
       let approved = 0;
@@ -94,13 +163,31 @@ timesheetRouter.post(
         approved += aHrs;
 
         const dayNormal = Math.min(8, aHrs);
-        const dayOt = Math.max(0, aHrs - 8); // NO truncation (PDF p.11: record 100/200 actual OT hours)
+        const dayOt = Math.max(0, aHrs - 8); // NO truncation (PDF p.11)
         normal += dayNormal;
         ot += dayOt;
         if (ev.verification_status === 'needs_review') exceptions++;
 
         const sName = ev.site_name || 'Headquarters';
         bySite[sName] = Number(((bySite[sName] || 0) + aHrs).toFixed(2));
+      }
+
+      // Include web Punch In/Out records (attendance_records) for dates without a v2 event
+      for (const r of myWebRecs) {
+        let hrs = 0;
+        if (r.check_in && r.check_out) {
+          hrs = Math.max(0, (new Date(r.check_out).getTime() - new Date(r.check_in).getTime()) / 3600000);
+          hrs = Number(hrs.toFixed(2));
+        } else if (r.check_in && !r.check_out) {
+          exceptions++; // Open punch-in with no punch-out
+        }
+        declared += hrs;
+        certified += hrs;
+        approved += hrs;
+        normal += Math.min(8, hrs);
+        ot += Math.max(0, hrs - 8);
+        const sName = r.site || 'Headquarters';
+        bySite[sName] = Number(((bySite[sName] || 0) + hrs).toFixed(2));
       }
 
       const siteBreakdown = Object.entries(bySite).map(([site, hours]) => ({ site, hours }));
@@ -140,6 +227,16 @@ timesheetRouter.post(
       );
       generated.push(up.rows[0]);
     }
+
+    await logAudit({
+      companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'monthly_timesheet',
+      entityId: period,
+      action: 'TIMESHEETS_GENERATED',
+      newValue: { period, count: generated.length },
+    });
 
     res.json({ success: true, period, timesheets: generated });
   })
