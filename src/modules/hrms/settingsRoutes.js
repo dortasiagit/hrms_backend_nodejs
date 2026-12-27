@@ -172,12 +172,13 @@ settingsRouter.post(
     const lng = parseCoord(b.longitude, -180, 180, 'Longitude');
     if (lng.error) return res.json({ success: false, message: lng.error });
 
+    const locationId = crypto.randomUUID();
     const ins = await query(
       `INSERT INTO public.company_locations
         (id, company_id, name, address, city, country, latitude, longitude, place_id, is_hq, created_by)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING *`,
       [
-        crypto.randomUUID(),
+        locationId,
         req.company.companyId,
         String(b.name).trim(),
         b.address || '',
@@ -190,6 +191,19 @@ settingsRouter.post(
         req.auth.userId,
       ]
     );
+
+    // Automatically enable every newly added company location as a selectable attendance site (GPS, 25m default)
+    // so it appears immediately in Employees → Assign Working Site & Attendance without a separate manual step.
+    await query(
+      `INSERT INTO public.attendance_sites
+        (id, company_id, location_id, manager_employee_id, radius_m, start_time, end_time, required_hours, attendance_mode, grace_period_minutes, created_by)
+       VALUES ($1,$2,$3,'EMP-001',25,'09:00','18:00',8,'GPS',15,$4)
+       ON CONFLICT (company_id, location_id) DO NOTHING`,
+      [crypto.randomUUID(), req.company.companyId, locationId, req.auth.userId]
+    ).catch((err) => {
+      console.warn('[LOCATION AUTO-SITE]', err.message);
+    });
+
     res.json({ success: true, location: ins.rows[0] });
   })
 );
