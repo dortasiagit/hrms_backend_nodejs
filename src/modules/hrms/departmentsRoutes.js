@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import multer from 'multer';
-import { query } from '../../db/pool.js';
+import { query, withTransaction } from '../../db/pool.js';
 import { env } from '../../config/env.js';
 import { asyncHandler } from '../../middleware/errors.js';
 import { requireAuth, requireMfa, requireCompany, requireAdmin } from '../../middleware/auth.js';
@@ -194,6 +194,41 @@ departmentsRouter.post(
     );
 
     res.json({ success: true, department: mapDepartment(ins.rows[0]) });
+  })
+);
+
+departmentsRouter.post(
+  '/:id/job-roles',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
+    if (!title || title.length > 120) {
+      return res.status(400).json({ success: false, message: 'Enter a job title between 1 and 120 characters.' });
+    }
+    const orgId = req.company.companyId;
+    const role = await withTransaction(async (client) => {
+      const department = await client.query(
+        'SELECT id FROM public.departments WHERE id::text = $1 AND organization_id = $2 FOR UPDATE',
+        [req.params.id, orgId]
+      );
+      if (!department.rowCount) return null;
+      const departmentId = department.rows[0].id;
+      const existing = await client.query(
+        `SELECT id, title FROM public.department_job_roles
+         WHERE department_id = $1 AND organization_id = $2 AND lower(title) = lower($3)
+         ORDER BY id LIMIT 1`,
+        [departmentId, orgId, title]
+      );
+      if (existing.rowCount) return existing.rows[0];
+      const inserted = await client.query(
+        `INSERT INTO public.department_job_roles (id, department_id, organization_id, title)
+         VALUES ($1, $2, $3, $4) RETURNING id, title`,
+        [crypto.randomUUID(), departmentId, orgId, title]
+      );
+      return inserted.rows[0];
+    });
+    if (!role) return res.status(404).json({ success: false, message: 'Department not found.' });
+    res.json({ success: true, role });
   })
 );
 

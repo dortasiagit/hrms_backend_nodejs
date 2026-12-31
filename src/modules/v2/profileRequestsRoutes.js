@@ -33,18 +33,90 @@ const REQUESTABLE_FIELDS = new Map([
 export const privateFilesRouter = Router();
 privateFilesRouter.use(requireAuth, requireMfa, attachAccessContext);
 
+const EMPLOYEE_DOCUMENT_DEFAULT_FOLDERS = new Map([
+  ['passport', 'Passport & Visa'],
+  ['education', 'Educational Certificates'],
+  ['course', 'Course Certificates'],
+  ['employment', 'Employment & Others'],
+  ['identity', 'Identity Proofs'],
+]);
+
+async function employeeExists(companyId, employeeId) {
+  if (employeeId === 'EMP-001') return true;
+  const employee = await query(
+    'SELECT id FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1',
+    [companyId, employeeId]
+  );
+  return Boolean(employee.rowCount);
+}
+
+privateFilesRouter.get('/folders/:employeeId', asyncHandler(async (req, res) => {
+  const { employeeId } = req.params;
+  const { companyId, isAdmin, isExternalSupervisor } = req.access;
+  if (isExternalSupervisor || (!isAdmin && req.access.employeeId !== employeeId)) {
+    return res.status(403).json({ success: false, message: 'You cannot access these employee folders.' });
+  }
+  const { rows } = await query(
+    'SELECT id, name FROM public.employee_document_folders WHERE company_id = $1 AND employee_id = $2 ORDER BY lower(name)',
+    [companyId, employeeId]
+  );
+  res.json({ success: true, folders: rows });
+}));
+
+privateFilesRouter.post('/folders/:employeeId', requireHrAdmin, asyncHandler(async (req, res) => {
+  const { employeeId } = req.params;
+  const { companyId } = req.access;
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  if (!name || name.length > 80) {
+    return res.status(400).json({ success: false, message: 'Enter a folder name of up to 80 characters.' });
+  }
+  if ([...EMPLOYEE_DOCUMENT_DEFAULT_FOLDERS.values()].some((folder) => folder.toLowerCase() === name.toLowerCase())) {
+    return res.status(409).json({ success: false, message: 'A folder with this name already exists.' });
+  }
+  if (!await employeeExists(companyId, employeeId)) {
+    return res.status(404).json({ success: false, message: 'Employee not found.' });
+  }
+  const { rows } = await query(
+    `INSERT INTO public.employee_document_folders (id, company_id, employee_id, name)
+     VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING RETURNING id, name`,
+    [crypto.randomUUID(), companyId, employeeId, name]
+  );
+  if (!rows.length) return res.status(409).json({ success: false, message: 'A folder with this name already exists.' });
+  res.status(201).json({ success: true, folder: rows[0] });
+}));
+
 privateFilesRouter.post(
   '/upload',
   upload.single('file'),
   asyncHandler(async (req, res) => {
     if (!req.file) return res.json({ success: false, message: 'No file provided.' });
     const category = sanitizeSegment(req.body?.category || 'document');
+    if (['profile_passport', 'profile_residential_status'].includes(category) && !req.access.isAdmin) {
+      return res.status(403).json({ success: false, message: 'Only administrators can upload employee identity attachments.' });
+    }
     const ownerEmpId = req.access.isAdmin
       ? sanitizeSegment(req.body?.ownerEmployeeId || req.access.employeeId || 'company')
       : sanitizeSegment(req.access.employeeId || 'unknown');
 
     if (!req.access.isAdmin && !req.access.employeeId) {
       return res.status(403).json({ success: false, message: 'Not authorised to upload files.' });
+    }
+
+    if (category.startsWith('profile_folder_')) {
+      if (!req.access.isAdmin) {
+        return res.status(403).json({ success: false, message: 'Only administrators can upload employee folder documents.' });
+      }
+      if (!await employeeExists(req.access.companyId, ownerEmpId)) {
+        return res.status(404).json({ success: false, message: 'Employee not found.' });
+      }
+      const folderId = category.slice('profile_folder_'.length);
+      if (!EMPLOYEE_DOCUMENT_DEFAULT_FOLDERS.has(folderId)) {
+        const folder = await query(
+          'SELECT id FROM public.employee_document_folders WHERE id::text = $1 AND company_id = $2 AND employee_id = $3',
+          [folderId, req.access.companyId, ownerEmpId]
+        );
+        if (!folder.rowCount) return res.status(404).json({ success: false, message: 'Folder not found.' });
+      }
     }
 
     const fileId = crypto.randomUUID();

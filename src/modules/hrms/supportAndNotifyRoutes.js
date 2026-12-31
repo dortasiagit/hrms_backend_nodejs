@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
 import multer from 'multer';
+import path from 'node:path';
 import sanitizeHtml from 'sanitize-html';
 import { query } from '../../db/pool.js';
 import { env } from '../../config/env.js';
@@ -10,6 +11,7 @@ import { attachAccessContext, requireHrAdmin, logAudit } from '../v2/rbac.js';
 import {
   saveStorageFile,
   readStorageFile,
+  resolveSafeStoragePath,
   sanitizeSegment,
   contentTypeFromName,
   ALLOWED_UPLOAD_SCOPES,
@@ -746,6 +748,9 @@ filesRouter.get(
   '/public/*',
   asyncHandler(async (req, res) => {
     const rel = req.params[0];
+    const { full } = resolveSafeStoragePath(rel);
+    const folder = path.relative(path.resolve(env.storage.root), full).split(path.sep)[0].replace(/[. ]+$/, '').toLowerCase();
+    if (folder === 'private') return res.status(404).end();
     const data = await readStorageFile(rel);
     res.setHeader('Content-Type', contentTypeFromName(rel));
     res.send(data);
