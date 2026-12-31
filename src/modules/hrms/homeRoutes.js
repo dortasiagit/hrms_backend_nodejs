@@ -29,6 +29,10 @@ homeRouter.get(
       sessRes,
       expRes,
       compExpRes,
+      tsMonthRes,
+      payRunRes,
+      payItemsRes,
+      statRatesRes,
     ] = await Promise.all([
       query(
         `SELECT u.id AS user_id, u.email, p.full_name, p.designation, p.avatar_url
@@ -40,8 +44,8 @@ homeRouter.get(
           LIMIT 1`,
         [companyId]
       ),
-      query('SELECT id, name, department, role, status, avatar, joined_date FROM public.employee_roster WHERE company_id = $1 ORDER BY position ASC, created_at ASC', [companyId]).catch(() =>
-        query('SELECT id, name, department, role, status, avatar, joined_date FROM public.employee_roster WHERE company_id = $1 ORDER BY id ASC', [companyId])
+      query('SELECT id, name, department, role, status, avatar, joined_date::text AS joined_date, updated_at FROM public.employee_roster WHERE company_id = $1 ORDER BY position ASC, updated_at DESC', [companyId]).catch(() =>
+        query('SELECT id, name, department, role, status, avatar, joined_date::text AS joined_date, updated_at FROM public.employee_roster WHERE company_id = $1 ORDER BY id ASC', [companyId])
       ),
       query('SELECT employee_id, residency_status, work_pass_type FROM public.employee_details WHERE company_id = $1', [companyId]),
       query(
@@ -108,6 +112,26 @@ homeRouter.get(
         `SELECT employee_id, title, record_category, expiry_date::text AS expiry_date
            FROM public.employee_compliance_records
           WHERE company_id = $1 AND expiry_date IS NOT NULL`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT status FROM public.monthly_timesheets
+          WHERE company_id = $1 AND period_month = $2`,
+        [companyId, today.slice(0, 7)]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT status FROM public.payroll_runs
+          WHERE company_id = $1 AND period_month = $2 LIMIT 1`,
+        [companyId, today.slice(0, 7)]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT payment_status FROM public.payroll_items
+          WHERE company_id = $1 AND period_month = $2`,
+        [companyId, today.slice(0, 7)]
+      ).catch(() => ({ rows: [] })),
+      query(
+        `SELECT rule_type FROM public.statutory_rate_tables
+          WHERE company_id = $1 AND is_active = TRUE`,
         [companyId]
       ).catch(() => ({ rows: [] })),
     ]);
@@ -273,24 +297,61 @@ homeRouter.get(
       });
     }
 
-    // Recent activity
-    const recentActivity = mergedTodayAtt.length > 0
-      ? mergedTodayAtt.slice(0, 5).map((a) => {
-          const p = personById.get(a.employee_id);
-          const via = a.source ? ` (${String(a.source).toUpperCase()} ${String(a.mode || 'GPS').toUpperCase()})` : '';
-          return {
-            type: a.check_out ? 'check_out' : 'check_in',
-            title: `${p?.name || a.employee_id} ${a.check_out ? 'punched out' : 'punched in'}`,
-            subtitle: `${a.site || 'Headquarters'}${via}`,
-            timestamp: a.check_out || a.check_in,
-          };
-        })
-      : employees.slice(0, 5).map((e) => ({
-          type: 'onboard',
-          title: `${e.name} joined`,
-          subtitle: `${e.role || 'Team Member'} · ${e.department || 'Unassigned'}`,
-          timestamp: e.joined_date,
-        }));
+    // Recent activity — combine BOTH attendance events AND newly onboarded employees, newest first
+    const attActivities = mergedTodayAtt.slice(0, 6).map((a) => {
+      const p = personById.get(a.employee_id);
+      const via = a.source ? ` (${String(a.source).toUpperCase()} ${String(a.mode || 'GPS').toUpperCase()})` : '';
+      return {
+        type: a.check_out ? 'check_out' : 'check_in',
+        title: `${p?.name || a.employee_id} ${a.check_out ? 'punched out' : 'punched in'}`,
+        subtitle: `${a.site || 'Headquarters'}${via}`,
+        timestamp: a.check_out || a.check_in,
+      };
+    });
+    const onboardActivities = [...employees]
+      .sort((a, b) => new Date(b.updated_at || b.joined_date || 0).getTime() - new Date(a.updated_at || a.joined_date || 0).getTime())
+      .slice(0, 5)
+      .map((e) => ({
+        type: 'onboard',
+        title: `${e.name} joined`,
+        subtitle: `${e.role || 'Team Member'} · ${e.department || 'Unassigned'}`,
+        timestamp: e.updated_at || e.joined_date || null,
+      }));
+    const recentActivity = [...attActivities, ...onboardActivities]
+      .sort((a, b) => new Date(b.timestamp || 0).getTime() - new Date(a.timestamp || 0).getTime())
+      .slice(0, 6);
+
+    // Payday Pulse — real readiness score for current YYYY-MM
+    const currentPeriod = today.slice(0, 7);
+    const tsRows = tsMonthRes.rows || [];
+    const tsTotal = tsRows.length;
+    const tsLocked = tsRows.filter((t) => t.status === 'payroll_locked').length;
+    const hasCpfRate = (statRatesRes.rows || []).some((r) => r.rule_type === 'CPF');
+    const hasSdlRate = (statRatesRes.rows || []).some((r) => r.rule_type === 'SDL');
+    const runStatus = payRunRes.rows[0]?.status || 'not_started';
+    const payItems = payItemsRes.rows || [];
+    const payItemsCount = payItems.length;
+    const payPaidCount = payItems.filter((p) => p.payment_status === 'paid').length;
+
+    let readiness = 0;
+    if (hasCpfRate) readiness += 25;
+    if (tsTotal > 0) readiness += 25;
+    if (tsTotal > 0) readiness += Math.round((tsLocked / tsTotal) * 25);
+    if (runStatus === 'paid' || (payItemsCount > 0 && payPaidCount === payItemsCount)) readiness += 25;
+    else if (runStatus === 'locked' || runStatus === 'approved') readiness += 20;
+    else if (runStatus === 'draft' || payItemsCount > 0) readiness += 12;
+
+    const paydayPulse = {
+      period: currentPeriod,
+      readinessPercent: Math.min(100, readiness),
+      hasCpfRate,
+      hasSdlRate,
+      timesheetsTotal: tsTotal,
+      timesheetsLocked: tsLocked,
+      runStatus,
+      payrollItemsCount: payItemsCount,
+      payrollPaidCount: payPaidCount,
+    };
 
     // Build upcoming / expired document alerts (admin only, 90-day window)
     const todayUtc = Date.UTC(
@@ -366,6 +427,7 @@ homeRouter.get(
       employeeLocations,
       weeklyAttendance,
       recentActivity,
+      paydayPulse,
       canSeeExpiryAlerts: Boolean(req.company.isAdmin),
       expiryAlerts,
       expiryAlertCount: expiryAlerts.length,
