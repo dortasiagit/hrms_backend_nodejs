@@ -43,11 +43,22 @@ export function requireMfa(req, res, next) {
  */
 export async function getActiveCompany(userId) {
   const res = await query(
-    `SELECT cm.company_id, cm.role, cm.role_source,
+    `SELECT cm.company_id, cm.role, cm.role_source, cm.created_at,
             c.name AS company_name, c.legal_name AS legal_company_name,
-            c.logo_url, c.sector, c.mobile, c.founded_date, c.employee_count
+            c.logo_url, c.sector, c.mobile, c.founded_date, c.employee_count,
+            el.login_role,
+            (
+              SELECT owner_cm.user_id
+                FROM public.company_memberships owner_cm
+               WHERE owner_cm.company_id = cm.company_id
+                 AND lower(owner_cm.role) IN ('owner', 'admin', 'administrator', 'super_admin')
+               ORDER BY owner_cm.created_at ASC
+               LIMIT 1
+            ) AS owner_user_id
        FROM public.company_memberships cm
        JOIN public.companies c ON c.id = cm.company_id
+       LEFT JOIN public.employee_logins el
+         ON el.company_id = cm.company_id AND el.user_id = cm.user_id
       WHERE cm.user_id = $1
       ORDER BY cm.created_at ASC
       LIMIT 1`,
@@ -55,13 +66,23 @@ export async function getActiveCompany(userId) {
   );
   if (res.rows.length === 0) return null;
   const row = res.rows[0];
+  const roleLower = String(row.role || '').toLowerCase();
+  const isAdmin = ['owner', 'admin', 'administrator', 'hr_admin', 'super_admin'].includes(roleLower);
+  const isOwner = row.owner_user_id != null && String(row.owner_user_id) === String(userId);
+  const isSuperAdmin =
+    isAdmin &&
+    (isOwner ||
+      ['owner', 'super_admin'].includes(roleLower) ||
+      String(row.login_role || '') === 'Super Admin');
+
   return {
     companyId: row.company_id,
     role: row.role,
     roleSource: row.role_source,
-    isAdmin: ['owner', 'admin', 'administrator', 'hr_admin', 'super_admin'].includes(
-      String(row.role || '').toLowerCase()
-    ),
+    loginRole: isSuperAdmin ? 'Super Admin' : isAdmin ? 'Admin' : 'Employee',
+    isAdmin,
+    isSuperAdmin,
+    isOwner,
     companyName: row.company_name,
     legalCompanyName: row.legal_company_name,
     logoUrl: row.logo_url,
@@ -93,6 +114,16 @@ export function requireAdmin(req, res, next) {
     return res.status(403).json({
       success: false,
       message: 'Administrator access is required.',
+    });
+  }
+  return next();
+}
+
+export function requireSuperAdmin(req, res, next) {
+  if (!req.company?.isSuperAdmin) {
+    return res.status(403).json({
+      success: false,
+      message: 'Super Admin access is required for this action.',
     });
   }
   return next();

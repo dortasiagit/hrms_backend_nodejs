@@ -2,7 +2,7 @@ import { Router } from 'express';
 import multer from 'multer';
 import { query, withTransaction } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/errors.js';
-import { requireAuth, requireMfa, requireCompany, requireAdmin } from '../../middleware/auth.js';
+import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin } from '../../middleware/auth.js';
 import { saveStorageFile, readStorageFile, sanitizeSegment, contentTypeFromName } from '../../utils/storage.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
@@ -150,7 +150,13 @@ employeesRouter.get(
         })
       );
     }
-    res.json({ success: true, employees: list, sites: sitesRes.rows, isAdmin: req.company.isAdmin });
+    res.json({
+      success: true,
+      employees: list,
+      sites: sitesRes.rows,
+      isAdmin: req.company.isAdmin,
+      isSuperAdmin: Boolean(req.company.isSuperAdmin),
+    });
   })
 );
 
@@ -312,7 +318,7 @@ employeesRouter.put(
 
 employeesRouter.delete(
   '/:employeeId',
-  requireAdmin,
+  requireSuperAdmin,
   asyncHandler(async (req, res) => {
     if (req.params.employeeId === 'EMP-001') {
       return res.json({ success: false, message: 'Administrator cannot be deleted.' });

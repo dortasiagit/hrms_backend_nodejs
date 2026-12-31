@@ -472,7 +472,9 @@ authResourceRouter.get(
         companyName: company?.companyName || null,
         companyLogoUrl: company?.logoUrl || null,
         companyRole: company?.role || null,
+        loginRole: company?.loginRole || null,
         isAdmin: Boolean(company?.isAdmin),
+        isSuperAdmin: Boolean(company?.isSuperAdmin),
         mfaVerified: req.auth.mfaVerified,
       }),
     });

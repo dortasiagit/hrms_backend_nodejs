@@ -2,7 +2,7 @@ import { Router } from 'express';
 import crypto from 'node:crypto';
 import { query } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/errors.js';
-import { requireAuth, requireMfa, requireCompany, requireAdmin } from '../../middleware/auth.js';
+import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin } from '../../middleware/auth.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(requireAuth, requireMfa, requireCompany);
@@ -39,7 +39,7 @@ settingsRouter.get(
 
 settingsRouter.put(
   '/company',
-  requireAdmin,
+  requireSuperAdmin,
   asyncHandler(async (req, res) => {
     const b = req.body || {};
     const upd = await query(

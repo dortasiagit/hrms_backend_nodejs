@@ -63,8 +63,15 @@ export async function attachAccessContext(req, res, next) {
         companyId: company.companyId,
         employeeId,
         isAdmin: Boolean(company.isAdmin),
+        isSuperAdmin: Boolean(company.isSuperAdmin),
         isExternalSupervisor: supRes.rows.length > 0 && !company.isAdmin,
-        role: company.isAdmin ? 'hr_admin' : supRes.rows.length > 0 ? 'external_supervisor' : 'employee',
+        role: company.isSuperAdmin
+          ? 'super_admin'
+          : company.isAdmin
+          ? 'hr_admin'
+          : supRes.rows.length > 0
+          ? 'external_supervisor'
+          : 'employee',
         supervisorScopes: supRes.rows,
         mustChangePassword: Boolean(loginRow?.must_change_password),
       };

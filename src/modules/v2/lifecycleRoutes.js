@@ -152,12 +152,47 @@ lifecycleRouter.post(
 
     // Must match employee_logins_login_role_check: 'Super Admin' | 'Admin' | 'Employee'
     const normalizedRole =
-      role === 'Super Admin'
+      role === 'Super Admin' || String(role || '').toLowerCase() === 'super_admin'
         ? 'Super Admin'
         : ['hr_admin', 'Admin', 'admin', 'administrator'].includes(String(role))
         ? 'Admin'
         : 'Employee';
     const membershipRole = normalizedRole === 'Employee' ? 'member' : 'administrator';
+
+    // Only Super Admin can assign or modify Admin / Super Admin privileges
+    if (normalizedRole !== 'Employee' && !req.access.isSuperAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only a Super Admin can create or promote Admin / Super Admin accounts.',
+      });
+    }
+
+    const existingLoginRes = await query(
+      'SELECT user_id, login_role FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+      [req.access.companyId, employeeId]
+    );
+    const existingLoginRole = existingLoginRes.rows[0]?.login_role || null;
+    if (
+      (employeeId === 'EMP-001' || (existingLoginRole && existingLoginRole !== 'Employee')) &&
+      !req.access.isSuperAdmin
+    ) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only a Super Admin can modify or reset an Admin / Super Admin account.',
+      });
+    }
+    if (
+      existingLoginRes.rows[0]?.user_id &&
+      String(existingLoginRes.rows[0].user_id) === String(req.auth.userId) &&
+      normalizedRole !== 'Super Admin' &&
+      req.access.isSuperAdmin &&
+      req.company?.isOwner
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: 'The primary company owner cannot demote themselves from Super Admin.',
+      });
+    }
 
     const empRes = await query(
       'SELECT id, name FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1',
@@ -202,10 +237,12 @@ lifecycleRouter.post(
         );
       }
 
+      // Sync company_memberships.role on promotion/demotion (never silently ignore conflicts)
       await client.query(
         `INSERT INTO public.company_memberships (id, company_id, user_id, role)
          VALUES ($1, $2, $3, $4)
-         ON CONFLICT (company_id, user_id) DO NOTHING`,
+         ON CONFLICT (company_id, user_id) DO UPDATE SET
+           role = EXCLUDED.role`,
         [crypto.randomUUID(), req.access.companyId, userId, membershipRole]
       );
 
@@ -227,17 +264,19 @@ lifecycleRouter.post(
       entityType: 'employee_account',
       entityId: employeeId,
       action: 'ACCOUNT_PROVISIONED',
-      newValue: { email: cleanEmail, role },
+      newValue: { email: cleanEmail, loginRole: normalizedRole, membershipRole },
     });
 
     if (env.auth.devLogOtp) {
-      console.log(`[HR-PROVISION:DEV] employee=${employeeId} email=${cleanEmail} tempPassword=${generatedTemp}`);
+      console.log(`[HR-PROVISION:DEV] employee=${employeeId} email=${cleanEmail} role=${normalizedRole} tempPassword=${generatedTemp}`);
     }
 
     res.json({
       success: true,
       employeeId,
       email: cleanEmail,
+      loginRole: normalizedRole,
+      membershipRole,
       temporaryCredentialIssued: true,
       ...(env.nodeEnv === 'development' ? { devTemporaryPassword: generatedTemp } : {}),
     });
@@ -256,10 +295,17 @@ lifecycleRouter.post(
     }
 
     const loginRes = await query(
-      'SELECT user_id FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+      'SELECT user_id, login_role FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
       [req.access.companyId, empId]
     );
     const userId = loginRes.rows[0]?.user_id || null;
+    const targetLoginRole = loginRes.rows[0]?.login_role || 'Employee';
+    if (targetLoginRole !== 'Employee' && !req.access.isSuperAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'Only a Super Admin can deactivate an Admin or Super Admin account.',
+      });
+    }
 
     await withTransaction(async (client) => {
       await client.query(
