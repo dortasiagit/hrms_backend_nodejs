@@ -187,6 +187,78 @@ attendanceRouter.get(
 );
 
 attendanceRouter.get(
+  '/timesheet-calendar',
+  asyncHandler(async (req, res) => {
+    const companyId = req.company.companyId;
+    const period = req.query.period && /^\d{4}-\d{2}$/.test(String(req.query.period))
+      ? String(req.query.period)
+      : new Date().toISOString().slice(0, 7);
+
+    const callerEmpId = req.company.isAdmin
+      ? null
+      : await resolveEmployeeId(companyId, req.auth.userId, req.auth.email);
+
+    const [recRes, evRes] = await Promise.all([
+      query(
+        `SELECT employee_id, work_date::text AS work_date, check_in, check_out,
+                site, site_id, in_source, out_source, early_out, early_reason
+           FROM public.attendance_records
+          WHERE company_id = $1
+            AND to_char(work_date, 'YYYY-MM') = $2
+            AND ($3::text IS NULL OR employee_id = $3)
+          ORDER BY work_date DESC, check_in DESC NULLS LAST`,
+        [companyId, period, callerEmpId]
+      ),
+      query(
+        `SELECT id, event_id, employee_id, site_id, site_name, work_date::text AS work_date,
+                mode, source, clock_in_at, clock_out_at, verification_status
+           FROM public.attendance_events
+          WHERE company_id = $1
+            AND to_char(work_date, 'YYYY-MM') = $2
+            AND ($3::text IS NULL OR employee_id = $3)
+            AND (clock_in_at IS NOT NULL OR clock_out_at IS NOT NULL)
+          ORDER BY work_date DESC, COALESCE(clock_out_at, clock_in_at, server_received_at) DESC NULLS LAST`,
+        [companyId, period, callerEmpId]
+      ).catch(() => ({ rows: [] })),
+    ]);
+
+    const records = [
+      ...recRes.rows.map((r) => ({
+        id: `web-${r.employee_id}-${r.work_date}`,
+        employee_id: r.employee_id,
+        work_date: r.work_date,
+        check_in: r.check_in,
+        check_out: r.check_out,
+        site: r.site || 'Headquarters',
+        site_id: r.site_id,
+        source: String(r.in_source || 'web').toUpperCase(),
+        mode: String(r.in_source || 'web').toUpperCase() === 'MOBILE' ? 'GPS' : 'WEB',
+        verification_status: 'accepted',
+        early_out: Boolean(r.early_out),
+        early_reason: r.early_reason || null,
+      })),
+      ...evRes.rows.map((e) => ({
+        id: e.event_id || e.id,
+        employee_id: e.employee_id,
+        work_date: e.work_date,
+        check_in: e.clock_in_at,
+        check_out: e.clock_out_at,
+        site: e.site_name || 'Site',
+        site_id: e.site_id,
+        source: String(e.source || 'MOBILE').toUpperCase(),
+        mode: String(e.mode || 'GPS').toUpperCase(),
+        verification_status: e.verification_status || 'accepted',
+      })),
+    ].sort((a, b) => {
+      if (a.work_date !== b.work_date) return a.work_date < b.work_date ? 1 : -1;
+      return new Date(b.check_in || 0).getTime() - new Date(a.check_in || 0).getTime();
+    });
+
+    res.json({ success: true, period, records });
+  })
+);
+
+attendanceRouter.get(
   '/sites/config',
   asyncHandler(async (req, res) => {
     const companyId = req.company.companyId;
