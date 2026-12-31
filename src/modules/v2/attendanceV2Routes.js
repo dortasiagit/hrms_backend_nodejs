@@ -23,6 +23,101 @@ function haversineMeters(lat1, lon1, lat2, lon2) {
   return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
 }
 
+const MAX_GPS_ACCURACY_M = 50;
+const STALE_VISIT_HOURS = 12;
+
+export function computeDailySummary(rows, nowMs = Date.now()) {
+  const byEmp = new Map();
+  for (const r of rows) {
+    const empId = r.employee_id;
+    if (!byEmp.has(empId)) byEmp.set(empId, []);
+    byEmp.get(empId).push(r);
+  }
+
+  const summaries = [];
+  for (const [employeeId, empRows] of byEmp.entries()) {
+    const sorted = [...empRows].sort((a, b) => {
+      const ta = new Date(a.clock_in_at || a.clock_out_at || 0).getTime();
+      const tb = new Date(b.clock_in_at || b.clock_out_at || 0).getTime();
+      return ta - tb;
+    });
+
+    let prevEndMs = null;
+    let totalSiteMs = 0;
+    let totalGapMin = 0;
+    let incompleteCount = 0;
+    let staleCount = 0;
+    let hasOverlaps = false;
+
+    const visits = sorted.map((r) => {
+      const startMs = r.clock_in_at ? new Date(r.clock_in_at).getTime() : null;
+      const endMs = r.clock_out_at ? new Date(r.clock_out_at).getTime() : null;
+      const isIncomplete = Boolean(startMs && !endMs);
+      const openHours = isIncomplete ? (nowMs - startMs) / 3600000 : 0;
+      const isStale = isIncomplete && openHours > STALE_VISIT_HOURS;
+
+      let precedingGapMinutes = 0;
+      let isOverlapping = false;
+      if (prevEndMs != null && startMs != null) {
+        if (startMs < prevEndMs) {
+          isOverlapping = true;
+          hasOverlaps = true;
+        } else {
+          precedingGapMinutes = Math.round((startMs - prevEndMs) / 60000);
+          totalGapMin += precedingGapMinutes;
+        }
+      }
+
+      let siteHours = null;
+      if (startMs != null && endMs != null && endMs >= startMs) {
+        const durMs = Math.max(0, endMs - startMs);
+        siteHours = Number((durMs / 3600000).toFixed(2));
+        if (!isOverlapping) {
+          totalSiteMs += durMs;
+        }
+        prevEndMs = prevEndMs == null ? endMs : Math.max(prevEndMs, endMs);
+      }
+
+      if (isIncomplete) incompleteCount += 1;
+      if (isStale) staleCount += 1;
+
+      return {
+        id: r.id,
+        eventId: r.event_id || r.id,
+        siteId: r.site_id || null,
+        siteName: r.site_name || 'Site',
+        mode: String(r.mode || 'GPS').toUpperCase(),
+        source: String(r.source || 'MOBILE').toUpperCase(),
+        clockInAt: r.clock_in_at || null,
+        clockOutAt: r.clock_out_at || null,
+        siteHours,
+        precedingGapMinutes,
+        isIncomplete,
+        isStale,
+        openHours: isIncomplete ? Number(openHours.toFixed(1)) : null,
+        isOverlapping,
+        gpsAccuracyM: r.gps_accuracy_m != null ? Number(r.gps_accuracy_m) : null,
+        verificationStatus: r.verification_status || 'accepted',
+        flagReasons: Array.isArray(r.flag_reasons) ? r.flag_reasons : [],
+      };
+    });
+
+    summaries.push({
+      employeeId,
+      employeeName: sorted[0]?.employee_name || employeeId,
+      totalSiteHours: Number((totalSiteMs / 3600000).toFixed(2)),
+      totalGapMinutes: totalGapMin,
+      visitCount: visits.length,
+      incompleteCount,
+      staleCount,
+      hasOverlaps,
+      visits,
+    });
+  }
+
+  return summaries;
+}
+
 /**
  * Core idempotent attendance event processor (shared by Web, Mobile & Offline Sync).
  * Implements PDF p.5, p.6, p.17 rules:
@@ -71,16 +166,48 @@ async function processAttendanceEvent({ companyId, employeeId, event, source = '
   const eventType = String(event.eventType || (mode === 'MANUAL' ? 'MANUAL_ENTRY' : 'CLOCK_IN')).toUpperCase();
   const flags = [];
 
-  // 3. Validate site assignment at event time
+  // 3. Validate effective-dated site assignment OR approved temporary access for this date
   if (siteId) {
     const assignRes = await query(
       `SELECT 1 FROM public.attendance_site_members
-        WHERE company_id = $1 AND site_id = $2 AND employee_id = $3 LIMIT 1`,
-      [companyId, siteId, employeeId]
+        WHERE company_id = $1 AND site_id = $2 AND employee_id = $3
+          AND (effective_from IS NULL OR effective_from <= $4::date)
+          AND (effective_to IS NULL OR effective_to >= $4::date)
+        LIMIT 1`,
+      [companyId, siteId, employeeId, workDate]
     );
-    if (assignRes.rows.length === 0) {
+    let authorised = assignRes.rows.length > 0;
+    if (!authorised) {
+      const tempRes = await query(
+        `SELECT 1 FROM public.temporary_site_access_requests
+          WHERE company_id = $1 AND site_id = $2 AND employee_id = $3
+            AND work_date = $4::date AND status = 'approved'
+          LIMIT 1`,
+        [companyId, siteId, employeeId, workDate]
+      ).catch(() => ({ rows: [] }));
+      authorised = tempRes.rows.length > 0;
+    }
+    if (!authorised) {
+      if (eventType === 'CLOCK_IN' && source !== 'OFFLINE') {
+        return {
+          rejected: true,
+          code: 'UNAUTHORISED_SITE',
+          eventId,
+          status: 'rejected',
+          siteId,
+          siteName: site?.name || event.siteName || 'this site',
+          message: `You are not authorised for ${site?.name || 'this site'} on ${workDate}. Request temporary access to check in here.`,
+        };
+      }
       flags.push('UNASSIGNED_OR_STALE_SITE');
     }
+  }
+
+  // 3b. Capture & validate GPS accuracy (never silently bypass poor accuracy)
+  const rawAcc = event.accuracy ?? event.gpsAccuracyM ?? null;
+  const gpsAccuracyM = rawAcc != null && Number.isFinite(Number(rawAcc)) ? Number(Number(rawAcc).toFixed(2)) : null;
+  if (mode === 'GPS' && eventType === 'CLOCK_IN' && gpsAccuracyM != null && gpsAccuracyM > MAX_GPS_ACCURACY_M) {
+    flags.push('GPS_LOW_ACCURACY');
   }
 
   // 4. Timestamp plausibility (flag > 15 min clock skew into future or > 14 days old)
@@ -174,13 +301,15 @@ async function processAttendanceEvent({ companyId, employeeId, event, source = '
       const upd = await query(
         `UPDATE public.attendance_events
             SET clock_out_at = $1, out_latitude = $2, out_longitude = $3,
-                declared_hours = $4, verification_status = $5,
+                out_gps_accuracy_m = $4,
+                declared_hours = $5, verification_status = $6,
                 revision = revision + 1, updated_at = NOW()
-          WHERE id = $6 RETURNING *`,
+          WHERE id = $7 RETURNING *`,
         [
           outTime,
           event.latitude ?? null,
           event.longitude ?? null,
+          gpsAccuracyM,
           Number(hours.toFixed(2)),
           open.flag_reasons?.length ? 'needs_review' : 'supervisor_pending',
           open.id,
@@ -233,9 +362,9 @@ async function processAttendanceEvent({ companyId, employeeId, event, source = '
   const ins = await query(
     `INSERT INTO public.attendance_events
       (id, company_id, employee_id, site_id, site_name, event_id, work_date, mode, event_type,
-       device_captured_at, clock_in_at, clock_out_at, in_latitude, in_longitude, break_minutes,
+       device_captured_at, clock_in_at, clock_out_at, in_latitude, in_longitude, gps_accuracy_m, break_minutes,
        declared_hours, evidence_file_id, source, verification_status, flag_reasons, raw_payload)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20::jsonb,$21::jsonb)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21::jsonb,$22::jsonb)
      RETURNING *`,
     [
       recordId,
@@ -252,6 +381,7 @@ async function processAttendanceEvent({ companyId, employeeId, event, source = '
       clockOutAt,
       event.latitude ?? null,
       event.longitude ?? null,
+      gpsAccuracyM,
       breakMinutes,
       declaredHours,
       event.evidenceFileId || null,
@@ -566,6 +696,218 @@ attendanceV2Router.post(
       reason: note || cor.reason,
     });
     res.json({ success: true, correction: cor });
+  })
+);
+
+// Daily Multi-Site Attendance Summary (visits + inter-site gaps + stale/incomplete flags)
+attendanceV2Router.get(
+  '/daily-summary',
+  asyncHandler(async (req, res) => {
+    const companyId = req.access.companyId;
+    const date = req.query.date && /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date))
+      ? String(req.query.date)
+      : new Date().toISOString().slice(0, 10);
+    const requestedEmp = req.query.employeeId ? String(req.query.employeeId) : null;
+    const empFilter = req.access.isAdmin ? requestedEmp : req.access.employeeId;
+
+    const [evRes, recRes] = await Promise.all([
+      query(
+        `SELECT e.id, e.event_id, e.employee_id, e.site_id, e.site_name, e.mode, e.source,
+                e.clock_in_at, e.clock_out_at, e.gps_accuracy_m, e.verification_status, e.flag_reasons,
+                COALESCE(r.name, CASE WHEN e.employee_id = 'EMP-001' THEN 'Administrator' ELSE e.employee_id END) AS employee_name
+           FROM public.attendance_events e
+           LEFT JOIN public.employee_roster r ON r.company_id = e.company_id AND r.id = e.employee_id
+          WHERE e.company_id = $1 AND e.work_date = $2::date
+            AND ($3::text IS NULL OR e.employee_id = $3)
+            AND (e.clock_in_at IS NOT NULL OR e.clock_out_at IS NOT NULL)`,
+        [companyId, date, empFilter]
+      ),
+      query(
+        `SELECT a.employee_id, a.site_id, a.site AS site_name, a.check_in AS clock_in_at, a.check_out AS clock_out_at,
+                a.in_source AS source,
+                COALESCE(r.name, CASE WHEN a.employee_id = 'EMP-001' THEN 'Administrator' ELSE a.employee_id END) AS employee_name
+           FROM public.attendance_records a
+           LEFT JOIN public.employee_roster r ON r.company_id = a.company_id AND r.id = a.employee_id
+          WHERE a.company_id = $1 AND a.work_date = $2::date
+            AND ($3::text IS NULL OR a.employee_id = $3)
+            AND a.check_in IS NOT NULL`,
+        [companyId, date, empFilter]
+      ),
+    ]);
+
+    const combined = [
+      ...evRes.rows,
+      ...recRes.rows.map((r) => ({
+        id: `web-${r.employee_id}-${date}`,
+        event_id: `web-${r.employee_id}-${date}`,
+        employee_id: r.employee_id,
+        employee_name: r.employee_name,
+        site_id: r.site_id,
+        site_name: r.site_name || 'Headquarters',
+        mode: 'WEB',
+        source: String(r.source || 'WEB').toUpperCase(),
+        clock_in_at: r.clock_in_at,
+        clock_out_at: r.clock_out_at,
+        gps_accuracy_m: null,
+        verification_status: 'accepted',
+        flag_reasons: [],
+      })),
+    ];
+
+    const summaries = computeDailySummary(combined);
+    res.json({ success: true, date, staleThresholdHours: STALE_VISIT_HOURS, summaries });
+  })
+);
+
+// Temporary Site Access Requests (for visiting a site outside permanent assignment)
+attendanceV2Router.get(
+  '/temp-access',
+  asyncHandler(async (req, res) => {
+    const companyId = req.access.companyId;
+    const empFilter = req.access.isAdmin ? null : req.access.employeeId;
+    const rows = await query(
+      `SELECT t.id, t.employee_id AS "employeeId",
+              COALESCE(r.name, CASE WHEN t.employee_id = 'EMP-001' THEN 'Administrator' ELSE t.employee_id END) AS "employeeName",
+              t.site_id AS "siteId", l.name AS "siteName",
+              t.work_date::text AS "workDate", t.reason, t.status,
+              t.reviewed_by AS "reviewedBy", t.reviewed_at AS "reviewedAt",
+              t.review_note AS "reviewNote", t.created_at AS "createdAt"
+         FROM public.temporary_site_access_requests t
+         JOIN public.attendance_sites s ON s.id = t.site_id
+         JOIN public.company_locations l ON l.id = s.location_id
+         LEFT JOIN public.employee_roster r ON r.company_id = t.company_id AND r.id = t.employee_id
+        WHERE t.company_id = $1 AND ($2::text IS NULL OR t.employee_id = $2)
+        ORDER BY t.created_at DESC LIMIT 100`,
+      [companyId, empFilter]
+    );
+    res.json({ success: true, requests: rows.rows });
+  })
+);
+
+attendanceV2Router.post(
+  '/temp-access',
+  asyncHandler(async (req, res) => {
+    const b = req.body || {};
+    const siteId = b.siteId ? String(b.siteId) : null;
+    const workDate = b.workDate && /^\d{4}-\d{2}-\d{2}$/.test(String(b.workDate))
+      ? String(b.workDate)
+      : new Date().toISOString().slice(0, 10);
+    const reason = String(b.reason || '').trim();
+    const employeeId = req.access.isAdmin && b.employeeId ? String(b.employeeId) : req.access.employeeId;
+    if (!siteId || !reason || !employeeId) {
+      return res.status(400).json({ success: false, message: 'Site, work date, and reason are required.' });
+    }
+
+    const siteRes = await query(
+      `SELECT s.id, l.name FROM public.attendance_sites s
+         JOIN public.company_locations l ON l.id = s.location_id
+        WHERE s.id = $1 AND s.company_id = $2 LIMIT 1`,
+      [siteId, req.access.companyId]
+    );
+    if (siteRes.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Site not found.' });
+    }
+
+    const dup = await query(
+      `SELECT id FROM public.temporary_site_access_requests
+        WHERE company_id = $1 AND employee_id = $2 AND site_id = $3
+          AND work_date = $4::date AND status = 'pending' LIMIT 1`,
+      [req.access.companyId, employeeId, siteId, workDate]
+    );
+    if (dup.rows.length > 0) {
+      return res.status(409).json({ success: false, message: 'A pending request for this site and date already exists.' });
+    }
+
+    const id = crypto.randomUUID();
+    const ins = await query(
+      `INSERT INTO public.temporary_site_access_requests (id, company_id, employee_id, site_id, work_date, reason, status)
+       VALUES ($1,$2,$3,$4,$5::date,$6,'pending')
+       RETURNING id, employee_id AS "employeeId", site_id AS "siteId", work_date::text AS "workDate", reason, status, created_at AS "createdAt"`,
+      [id, req.access.companyId, employeeId, siteId, workDate, reason]
+    );
+
+    const admins = await query(
+      `SELECT DISTINCT user_id FROM public.company_memberships
+        WHERE company_id = $1 AND lower(role) IN ('owner', 'admin', 'administrator')`,
+      [req.access.companyId]
+    );
+    for (const adm of admins.rows) {
+      await query(
+        `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+         VALUES ($1,$2,'attendance',$3,$4,'/dashboard/approvals?tab=temp-access')`,
+        [
+          crypto.randomUUID(),
+          adm.user_id,
+          `Temporary Site Access — ${siteRes.rows[0].name}`,
+          `${employeeId} requested access to ${siteRes.rows[0].name} on ${workDate}: ${reason}`,
+        ]
+      ).catch(() => {});
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'temp_site_access',
+      entityId: id,
+      action: 'TEMP_SITE_ACCESS_REQUESTED',
+      newValue: { employeeId, siteId, siteName: siteRes.rows[0].name, workDate },
+      reason,
+    });
+
+    res.status(201).json({ success: true, request: { ...ins.rows[0], siteName: siteRes.rows[0].name } });
+  })
+);
+
+attendanceV2Router.post(
+  '/temp-access/:id/decide',
+  requireHrAdmin,
+  asyncHandler(async (req, res) => {
+    const { decision, note } = req.body || {};
+    if (!['approved', 'rejected'].includes(decision)) {
+      return res.status(400).json({ success: false, message: 'Decision must be approved or rejected.' });
+    }
+    const upd = await query(
+      `UPDATE public.temporary_site_access_requests
+          SET status = $1, reviewed_by = $2, reviewed_at = NOW(), review_note = $3
+        WHERE id = $4 AND company_id = $5 AND status = 'pending'
+        RETURNING *, work_date::text AS "workDateText"`,
+      [decision, req.auth.userId, note || null, req.params.id, req.access.companyId]
+    );
+    if (upd.rows.length === 0) {
+      return res.status(404).json({ success: false, message: 'Pending request not found.' });
+    }
+    const row = upd.rows[0];
+
+    const empLogin = await query(
+      'SELECT user_id FROM public.employee_logins WHERE company_id = $1 AND employee_id = $2 LIMIT 1',
+      [req.access.companyId, row.employee_id]
+    );
+    if (empLogin.rows[0]?.user_id) {
+      await query(
+        `INSERT INTO public.user_notifications (id, user_id, type, title, message, link)
+         VALUES ($1,$2,'attendance',$3,$4,'/dashboard/attendance')`,
+        [
+          crypto.randomUUID(),
+          empLogin.rows[0].user_id,
+          `Temporary Site Access ${decision === 'approved' ? 'Approved' : 'Rejected'}`,
+          `Your request for ${row.workDateText} was ${decision}.${note ? ` Note: ${note}` : ''}`,
+        ]
+      ).catch(() => {});
+    }
+
+    await logAudit({
+      companyId: req.access.companyId,
+      actorUserId: req.auth.userId,
+      actorRole: req.access.role,
+      entityType: 'temp_site_access',
+      entityId: row.id,
+      action: `TEMP_SITE_ACCESS_${decision.toUpperCase()}`,
+      newValue: { employeeId: row.employee_id, siteId: row.site_id, workDate: row.workDateText },
+      reason: note || row.reason,
+    });
+
+    res.json({ success: true, request: row });
   })
 );
 

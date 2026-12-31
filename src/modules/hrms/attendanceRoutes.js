@@ -49,7 +49,7 @@ attendanceRouter.get(
           ORDER BY l.is_hq DESC, l.name ASC`,
         [companyId]
       ),
-      query('SELECT site_id, employee_id FROM public.attendance_site_members WHERE company_id = $1', [companyId]),
+      query('SELECT site_id, employee_id, effective_from::text AS effective_from, effective_to::text AS effective_to FROM public.attendance_site_members WHERE company_id = $1', [companyId]),
       query(
         `SELECT company_id, employee_id, work_date::text AS work_date, check_in, check_out,
                 site, site_id, in_source, out_source, early_out, early_reason
@@ -118,6 +118,13 @@ attendanceRouter.get(
       return tb - ta;
     });
 
+    const STALE_MS = 12 * 3600 * 1000;
+    const nowMs = Date.now();
+    for (const row of unified) {
+      const open = Boolean(row.checkIn && !row.checkOut);
+      row.isStale = open && nowMs - new Date(row.checkIn).getTime() > STALE_MS;
+    }
+
     const sites = sitesRes.rows.map((s) => {
       const assignedIds = membersRes.rows.filter((m) => m.site_id === s.id).map((m) => m.employee_id);
       const siteRows = unified.filter(
@@ -127,6 +134,7 @@ attendanceRouter.get(
       );
       const presentSet = new Set(siteRows.filter((r) => r.checkIn).map((r) => r.employeeId));
       const activeSet = new Set(siteRows.filter((r) => r.checkIn && !r.checkOut).map((r) => r.employeeId));
+      const staleSet = new Set(siteRows.filter((r) => r.isStale).map((r) => r.employeeId));
       return {
         id: s.id,
         locationId: s.location_id,
@@ -147,6 +155,7 @@ attendanceRouter.get(
         assignedEmployeeIds: assignedIds,
         presentCount: presentSet.size,
         activeCount: activeSet.size,
+        staleCount: staleSet.size,
       };
     });
 
@@ -169,11 +178,13 @@ attendanceRouter.get(
         verificationStatus: r.verificationStatus,
         flagReasons: r.flagReasons,
         eventId: r.eventId,
+        isStale: Boolean(r.isStale),
       };
     });
 
     const totalPresent = new Set(unified.filter((r) => r.checkIn).map((r) => r.employeeId)).size;
     const totalActive = new Set(unified.filter((r) => r.checkIn && !r.checkOut).map((r) => r.employeeId)).size;
+    const totalStale = new Set(unified.filter((r) => r.isStale).map((r) => r.employeeId)).size;
 
     res.json({
       success: true,
@@ -182,6 +193,7 @@ attendanceRouter.get(
       recentClocks,
       totalPresent,
       totalActive,
+      totalStale,
     });
   })
 );
@@ -265,7 +277,7 @@ attendanceRouter.get(
     const [locs, configured, members, roster] = await Promise.all([
       query('SELECT * FROM public.company_locations WHERE company_id = $1 ORDER BY is_hq DESC, name ASC', [companyId]),
       query('SELECT * FROM public.attendance_sites WHERE company_id = $1', [companyId]),
-      query('SELECT site_id, employee_id FROM public.attendance_site_members WHERE company_id = $1', [companyId]),
+      query('SELECT site_id, employee_id, effective_from::text AS effective_from, effective_to::text AS effective_to FROM public.attendance_site_members WHERE company_id = $1', [companyId]),
       query('SELECT id, name, role, department FROM public.employee_roster WHERE company_id = $1 ORDER BY name ASC', [companyId]),
     ]);
     res.json({
@@ -365,17 +377,28 @@ attendanceRouter.put(
   '/sites/:siteId/members',
   requireAdmin,
   asyncHandler(async (req, res) => {
-    const ids = Array.isArray(req.body?.employeeIds) ? req.body.employeeIds : [];
     const companyId = req.company.companyId;
+    const members = Array.isArray(req.body?.members)
+      ? req.body.members
+      : (Array.isArray(req.body?.employeeIds) ? req.body.employeeIds : []).map((employeeId) => ({
+          employeeId,
+          effectiveFrom: null,
+          effectiveTo: null,
+        }));
+
     await query('DELETE FROM public.attendance_site_members WHERE site_id = $1 AND company_id = $2', [
       req.params.siteId,
       companyId,
     ]);
-    for (const empId of ids) {
+    for (const m of members) {
+      const empId = m?.employeeId;
+      if (!empId) continue;
+      const effFrom = m.effectiveFrom && /^\d{4}-\d{2}-\d{2}$/.test(String(m.effectiveFrom)) ? String(m.effectiveFrom) : null;
+      const effTo = m.effectiveTo && /^\d{4}-\d{2}-\d{2}$/.test(String(m.effectiveTo)) ? String(m.effectiveTo) : null;
       await query(
-        `INSERT INTO public.attendance_site_members (site_id, company_id, employee_id, assigned_by)
-         VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,
-        [req.params.siteId, companyId, empId, req.auth.userId]
+        `INSERT INTO public.attendance_site_members (site_id, company_id, employee_id, assigned_by, effective_from, effective_to)
+         VALUES ($1,$2,$3,$4,$5::date,$6::date) ON CONFLICT DO NOTHING`,
+        [req.params.siteId, companyId, empId, req.auth.userId, effFrom, effTo]
       );
     }
     res.json({ success: true });
