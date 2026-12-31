@@ -13,7 +13,8 @@ employeesRouter.use(requireAuth, requireMfa, requireCompany);
 async function getAdminEmployeeRow(companyId, companyName) {
   const res = await query(
     `SELECT u.id AS user_id, u.email, p.full_name, p.first_name, p.last_name,
-            p.designation, p.mobile, p.nationality, p.gender, p.date_of_birth, p.avatar_url,
+            p.designation, p.mobile, p.nationality, p.gender,
+            p.date_of_birth::text AS date_of_birth, p.avatar_url,
             cm.created_at
        FROM public.company_memberships cm
        JOIN auth.users u ON u.id = cm.user_id
@@ -32,17 +33,17 @@ async function getAdminEmployeeRow(companyId, companyName) {
     firstName: r.first_name || '',
     lastName: r.last_name || '',
     email: r.email || '',
-    role: r.designation || 'Administrator',
+    role: r.designation ? String(r.designation).trim() : 'Administrator',
     appRole: 'Administrator',
     department: 'Executive',
-    manager: '—',
-    phone: r.mobile || '—',
+    manager: '',
+    phone: r.mobile || '',
     site: 'Headquarters',
-    address: '—',
+    address: '',
     joinedDate: r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : '',
-    nationality: r.nationality || '—',
-    gender: r.gender || '—',
-    dateOfBirth: r.date_of_birth || '—',
+    nationality: r.nationality || '',
+    gender: r.gender || '',
+    dateOfBirth: r.date_of_birth ? String(r.date_of_birth).slice(0, 10) : '',
     status: 'Active',
     avatar: r.avatar_url || null,
     companyName: companyName || '',
@@ -51,6 +52,12 @@ async function getAdminEmployeeRow(companyId, companyName) {
 }
 
 function mapRosterRow(r) {
+  const dob =
+    r.date_of_birth instanceof Date
+      ? `${r.date_of_birth.getFullYear()}-${String(r.date_of_birth.getMonth() + 1).padStart(2, '0')}-${String(r.date_of_birth.getDate()).padStart(2, '0')}`
+      : r.date_of_birth
+      ? String(r.date_of_birth).slice(0, 10)
+      : '';
   return {
     id: r.id,
     name: r.name,
@@ -64,10 +71,10 @@ function mapRosterRow(r) {
     phone: r.phone || '',
     site: r.site || '',
     address: r.address || '',
-    joinedDate: r.joined_date || '',
+    joinedDate: r.joined_date ? String(r.joined_date).slice(0, 10) : '',
     nationality: r.nationality || '',
     gender: r.gender || '',
-    dateOfBirth: r.date_of_birth || '',
+    dateOfBirth: dob,
     status: r.status || 'Active',
     avatar: r.avatar || null,
     isPublic: Boolean(r.is_public),
@@ -367,10 +374,24 @@ employeesRouter.get(
     }
     if (!employee) return res.json({ success: false, message: 'Employee not found.' });
 
+    const rawDetails = detailsRes.rows[0] || {};
+    if (rawDetails.date_of_birth) {
+      rawDetails.date_of_birth =
+        rawDetails.date_of_birth instanceof Date
+          ? `${rawDetails.date_of_birth.getFullYear()}-${String(rawDetails.date_of_birth.getMonth() + 1).padStart(2, '0')}-${String(rawDetails.date_of_birth.getDate()).padStart(2, '0')}`
+          : String(rawDetails.date_of_birth).slice(0, 10);
+    }
+    if (rawDetails.joined_date) {
+      rawDetails.joined_date =
+        rawDetails.joined_date instanceof Date
+          ? `${rawDetails.joined_date.getFullYear()}-${String(rawDetails.joined_date.getMonth() + 1).padStart(2, '0')}-${String(rawDetails.joined_date.getDate()).padStart(2, '0')}`
+          : String(rawDetails.joined_date).slice(0, 10);
+    }
+
     res.json({
       success: true,
       employee,
-      details: detailsRes.rows[0] || {},
+      details: rawDetails,
     });
   })
 );
@@ -458,6 +479,51 @@ employeesRouter.put(
          ON CONFLICT (company_id, employee_id) DO UPDATE SET ${updates}, updated_at = NOW()`,
         vals
       );
+    }
+
+    // Keep EMP-001 synced with owner's public.profiles so Settings -> Personal Info never drifts
+    if (empId === 'EMP-001') {
+      const ownerRes = await query(
+        `SELECT user_id FROM public.company_memberships
+          WHERE company_id = $1 AND lower(role) IN ('owner', 'admin', 'administrator')
+          ORDER BY created_at ASC LIMIT 1`,
+        [companyId]
+      );
+      const ownerUserId = ownerRes.rows[0]?.user_id;
+      if (ownerUserId) {
+        const cleanVal = (v) => (v !== undefined && v !== null && String(v).trim() !== '' && String(v).trim() !== '—' ? String(v).trim() : null);
+        const fullName = cleanVal(detailsInput.full_name || data.display_name || data.name);
+        const [fn, ...lnParts] = fullName ? fullName.split(/\s+/) : [];
+        const lastName = lnParts.length ? lnParts.join(' ') : null;
+        const dobRaw = cleanVal(detailsInput.date_of_birth || data.date_of_birth);
+        const dob = dobRaw && /^\d{4}-\d{2}-\d{2}$/.test(dobRaw.slice(0, 10)) ? dobRaw.slice(0, 10) : null;
+        await query(
+          `UPDATE public.profiles
+              SET full_name = COALESCE($1, full_name),
+                  first_name = COALESCE($2, first_name),
+                  last_name = COALESCE($3, last_name),
+                  designation = COALESCE($4, designation),
+                  mobile = COALESCE($5, mobile),
+                  nationality = COALESCE($6, nationality),
+                  gender = COALESCE($7, gender),
+                  date_of_birth = COALESCE($8::date, date_of_birth),
+                  avatar_url = COALESCE($9, avatar_url),
+                  updated_at = NOW()
+            WHERE id = $10`,
+          [
+            fullName,
+            fn || null,
+            lastName,
+            cleanVal(detailsInput.designation || detailsInput.job_title || data.role),
+            cleanVal(detailsInput.personal_mobile_number || data.phone),
+            cleanVal(detailsInput.nationality || data.nationality),
+            cleanVal(detailsInput.gender || data.gender),
+            dob,
+            cleanVal(detailsInput.avatar || data.avatar),
+            ownerUserId,
+          ]
+        ).catch((err) => console.warn('[EMP-001 PROFILE SYNC]', err.message));
+      }
     }
 
     res.json({ success: true, message: 'Employee profile saved.' });
