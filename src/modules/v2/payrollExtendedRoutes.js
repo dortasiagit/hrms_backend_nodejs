@@ -123,7 +123,7 @@ payrollRouter.post(
 
       const [roster, details, revisions, allowances, deductions, resHist, rateTables, timesheets, unpaidLeaves, approvedClaims] = await Promise.all([
         client.query('SELECT id FROM public.employee_roster WHERE company_id = $1', [companyId]),
-        client.query('SELECT employee_id, basic_salary, residency_status, date_of_birth, pr_effective_date, work_pass_type, cpf_arrangement, fwl_applicability, fwl_rate_value FROM public.employee_details WHERE company_id = $1', [companyId]),
+        client.query('SELECT employee_id, basic_salary, residency_status, date_of_birth, pr_effective_date, work_pass_type, cpf_contribution_config AS cpf_arrangement, fwl_applicability, fwl_rate_value FROM public.employee_details WHERE company_id = $1', [companyId]),
         client.query('SELECT employee_id, effective_date, new_salary FROM public.employee_salary_revisions WHERE company_id = $1 AND effective_date <= $2 ORDER BY effective_date DESC', [companyId, periodEnd]),
         client.query("SELECT employee_id, amount FROM public.employee_allowances WHERE company_id = $1 AND is_active = TRUE AND (effective_from IS NULL OR effective_from <= $2::date)", [companyId, periodEnd]),
         client.query("SELECT employee_id, amount FROM public.employee_deductions WHERE company_id = $1 AND is_active = TRUE AND (effective_from IS NULL OR effective_from <= $2::date)", [companyId, periodEnd]),
