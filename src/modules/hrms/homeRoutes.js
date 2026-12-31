@@ -28,6 +28,7 @@ homeRouter.get(
       passkeyRes,
       sessRes,
       expRes,
+      compExpRes,
     ] = await Promise.all([
       query(
         `SELECT u.id AS user_id, u.email, p.full_name, p.designation, p.avatar_url
@@ -90,16 +91,25 @@ homeRouter.get(
       query('SELECT COUNT(*)::int AS cnt FROM public.user_passkeys WHERE user_id = $1', [req.auth.userId]),
       query('SELECT COUNT(*)::int AS cnt FROM public.user_sessions WHERE user_id = $1 AND is_revoked = FALSE', [req.auth.userId]),
       query(
-        `SELECT employee_id, work_pass_expiry_date, passport_expiry_date, identity_doc_expiry_date
+        `SELECT employee_id,
+                work_pass_type, work_pass_expiry_date::text AS work_pass_expiry_date,
+                passport_expiry_date::text AS passport_expiry_date,
+                identity_doc_type, identity_doc_expiry_date::text AS identity_doc_expiry_date
            FROM public.employee_details
           WHERE company_id = $1
             AND (
-              (work_pass_expiry_date IS NOT NULL AND work_pass_expiry_date <= (CURRENT_DATE + INTERVAL '90 days')::text)
-              OR (passport_expiry_date IS NOT NULL AND passport_expiry_date <= (CURRENT_DATE + INTERVAL '90 days')::text)
-              OR (identity_doc_expiry_date IS NOT NULL AND identity_doc_expiry_date <= (CURRENT_DATE + INTERVAL '90 days')::text)
+              work_pass_expiry_date IS NOT NULL
+              OR passport_expiry_date IS NOT NULL
+              OR identity_doc_expiry_date IS NOT NULL
             )`,
         [companyId]
       ),
+      query(
+        `SELECT employee_id, title, record_category, expiry_date::text AS expiry_date
+           FROM public.employee_compliance_records
+          WHERE company_id = $1 AND expiry_date IS NOT NULL`,
+        [companyId]
+      ).catch(() => ({ rows: [] })),
     ]);
 
     const employees = rosterRes.rows;
@@ -282,6 +292,66 @@ homeRouter.get(
           timestamp: e.joined_date,
         }));
 
+    // Build upcoming / expired document alerts (admin only, 90-day window)
+    const todayUtc = Date.UTC(
+      new Date().getUTCFullYear(),
+      new Date().getUTCMonth(),
+      new Date().getUTCDate()
+    );
+    const calcDaysLeft = (dateStr) => {
+      if (!dateStr) return null;
+      const parts = String(dateStr).slice(0, 10).split('-').map(Number);
+      if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) return null;
+      return Math.round((Date.UTC(parts[0], parts[1] - 1, parts[2]) - todayUtc) / 86400000);
+    };
+
+    const expiryAlerts = [];
+    if (req.company.isAdmin) {
+      const pushAlert = (employeeId, document, rawDate) => {
+        const expiryDate = rawDate ? String(rawDate).slice(0, 10) : null;
+        const daysLeft = calcDaysLeft(expiryDate);
+        if (daysLeft === null || daysLeft > 90) return;
+        const person = personById.get(employeeId);
+        expiryAlerts.push({
+          employeeId,
+          employeeName: person?.name || employeeId,
+          avatar: person?.avatar || null,
+          document,
+          expiryDate,
+          daysLeft,
+          link: `/dashboard/employees/${encodeURIComponent(employeeId)}?tab=documents`,
+        });
+      };
+
+      for (const row of expRes.rows) {
+        if (row.work_pass_expiry_date) {
+          pushAlert(
+            row.employee_id,
+            row.work_pass_type ? `${row.work_pass_type}` : 'Work Pass',
+            row.work_pass_expiry_date
+          );
+        }
+        if (row.passport_expiry_date) {
+          pushAlert(row.employee_id, 'Passport', row.passport_expiry_date);
+        }
+        if (row.identity_doc_expiry_date) {
+          pushAlert(
+            row.employee_id,
+            row.identity_doc_type || 'Identity Document',
+            row.identity_doc_expiry_date
+          );
+        }
+      }
+      for (const row of compExpRes.rows) {
+        pushAlert(
+          row.employee_id,
+          row.title || row.record_category || 'Compliance Document',
+          row.expiry_date
+        );
+      }
+      expiryAlerts.sort((a, b) => a.daysLeft - b.daysLeft);
+    }
+
     res.json({
       success: true,
       company: {
@@ -296,7 +366,9 @@ homeRouter.get(
       employeeLocations,
       weeklyAttendance,
       recentActivity,
-      expiryAlertCount: req.company.isAdmin ? expRes.rows.length : 0,
+      canSeeExpiryAlerts: Boolean(req.company.isAdmin),
+      expiryAlerts,
+      expiryAlertCount: expiryAlerts.length,
       security: {
         totpCount: totpRes.rows[0]?.cnt || 0,
         passkeyCount: passkeyRes.rows[0]?.cnt || 0,
