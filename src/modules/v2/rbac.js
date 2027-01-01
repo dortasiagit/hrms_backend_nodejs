@@ -13,8 +13,8 @@ export async function attachAccessContext(req, res, next) {
       return res.status(401).json({ success: false, message: 'Authentication required.' });
     }
 
-    // Check active company membership (Admin / HR / Employee)
-    const company = await getActiveCompany(userId);
+    // Check active company membership (honours selected company from JWT cid)
+    const company = await getActiveCompany(userId, req.auth?.companyId || null);
 
     // Check external client supervisor scopes (restricted role inside the same mobile app)
     const supRes = await query(

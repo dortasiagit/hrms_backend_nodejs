@@ -15,6 +15,7 @@ export async function requireAuth(req, res, next) {
       email: String(payload.email || ''),
       sessionId: String(payload.sid || ''),
       mfaVerified: Boolean(payload.mfa),
+      companyId: payload.cid ? String(payload.cid) : null,
       claims: payload,
     };
     return next();
@@ -38,12 +39,39 @@ export function requireMfa(req, res, next) {
 }
 
 /**
- * Look up the caller's active company membership.
- * Matches Java's CompanyAccessService.
+ * List all companies a user can access via active memberships or non-blocked employee logins.
  */
-export async function getActiveCompany(userId) {
+export async function getUserCompanies(userId) {
   const res = await query(
-    `SELECT cm.company_id, cm.role, cm.role_source, cm.created_at,
+    `SELECT cm.company_id AS id, c.name, c.legal_name AS "legalName", c.logo_url AS "logoUrl",
+            cm.role, el.employee_id AS "employeeId", el.login_role AS "loginRole",
+            cm.created_at
+       FROM public.company_memberships cm
+       JOIN public.companies c ON c.id = cm.company_id
+       LEFT JOIN public.employee_logins el
+         ON el.company_id = cm.company_id AND el.user_id = cm.user_id
+      WHERE cm.user_id = $1
+        AND (el.blocked IS NULL OR el.blocked = FALSE)
+      ORDER BY cm.created_at ASC`,
+    [userId]
+  );
+  return res.rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    legalName: r.legalName,
+    logoUrl: r.logoUrl,
+    role: r.role,
+    loginRole: r.loginRole || r.role,
+    employeeId: r.employeeId || null,
+  }));
+}
+
+/**
+ * Look up the caller's active company membership.
+ * Honours preferredCompanyId (from JWT `cid` / `user_sessions.active_company_id`) when the user belongs to it.
+ */
+export async function getActiveCompany(userId, preferredCompanyId = null) {
+  const baseQuery = `SELECT cm.company_id, cm.role, cm.role_source, cm.created_at,
             c.name AS company_name, c.legal_name AS legal_company_name,
             c.logo_url, c.sector, c.mobile, c.founded_date, c.employee_count,
             el.login_role,
@@ -59,11 +87,13 @@ export async function getActiveCompany(userId) {
        JOIN public.companies c ON c.id = cm.company_id
        LEFT JOIN public.employee_logins el
          ON el.company_id = cm.company_id AND el.user_id = cm.user_id
-      WHERE cm.user_id = $1
-      ORDER BY cm.created_at ASC
-      LIMIT 1`,
-    [userId]
-  );
+      WHERE cm.user_id = $1`;
+  let res = preferredCompanyId
+    ? await query(`${baseQuery} AND cm.company_id = $2 LIMIT 1`, [userId, preferredCompanyId])
+    : { rows: [] };
+  if (res.rows.length === 0) {
+    res = await query(`${baseQuery} ORDER BY cm.created_at ASC LIMIT 1`, [userId]);
+  }
   if (res.rows.length === 0) return null;
   const row = res.rows[0];
   const roleLower = String(row.role || '').toLowerCase();
@@ -95,7 +125,7 @@ export async function getActiveCompany(userId) {
 
 export async function requireCompany(req, res, next) {
   try {
-    const company = await getActiveCompany(req.auth.userId);
+    const company = await getActiveCompany(req.auth.userId, req.auth.companyId);
     if (!company) {
       return res.status(403).json({
         success: false,

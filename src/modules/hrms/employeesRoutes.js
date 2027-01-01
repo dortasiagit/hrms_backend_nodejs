@@ -4,8 +4,184 @@ import { query, withTransaction } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/errors.js';
 import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin } from '../../middleware/auth.js';
 import { saveStorageFile, readStorageFile, sanitizeSegment, contentTypeFromName } from '../../utils/storage.js';
+import {
+  RESIDENCY_OPTIONS,
+  WORK_PASS_TYPES,
+  normalizeResidency,
+  evaluateResidencyDecision,
+} from '../frs/statutoryRules.js';
 
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
+
+function extractLegacyWorkPass(rawResidency) {
+  const s = String(rawResidency || '').trim().toLowerCase();
+  if (s === 'employment pass' || s === 'ep') return 'EP';
+  if (s === 's pass' || s === 'spass') return 'S Pass';
+  if (s === 'work permit' || s === 'wp') return 'Work Permit';
+  if (s === 'dp' || s.includes('dependant')) return 'DP';
+  if (s === 'ltvp') return 'LTVP';
+  return '';
+}
+
+function validateEmployeeNumber(raw) {
+  const clean = String(raw || '').trim();
+  if (!clean) return { valid: true, value: '' };
+  if (clean.length < 2 || clean.length > 40 || !/^[A-Za-z0-9][A-Za-z0-9/_-]*$/.test(clean)) {
+    return {
+      valid: false,
+      message: 'Employee ID must be 2–40 characters using only letters, numbers, hyphens, underscores, or slashes.',
+    };
+  }
+  return { valid: true, value: clean };
+}
+
+async function computeNextEmployeeId(runner, companyId) {
+  const [rosterRes, detRes] = await Promise.all([
+    runner.query('SELECT id, position FROM public.employee_roster WHERE company_id = $1', [companyId]),
+    runner
+      .query('SELECT employee_number FROM public.employee_details WHERE company_id = $1 AND employee_number IS NOT NULL', [companyId])
+      .catch(() => ({ rows: [] })),
+  ]);
+  let maxNum = 1; // EMP-001 reserved for owner/admin
+  let maxPos = 0;
+  for (const r of rosterRes.rows) {
+    const m = /^EMP-(\d+)$/i.exec(String(r.id || '').trim());
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+    maxPos = Math.max(maxPos, Number(r.position || 0));
+  }
+  for (const d of detRes.rows) {
+    const m = /^EMP-(\d+)$/i.exec(String(d.employee_number || '').trim());
+    if (m) maxNum = Math.max(maxNum, Number(m[1]));
+  }
+  const nextId = `EMP-${String(maxNum + 1).padStart(3, '0')}`;
+  return { nextId, nextPosition: maxPos + 1 };
+}
+
+async function checkDuplicateEmployeeNumber(runner, companyId, employeeNumber, excludeEmployeeId = null) {
+  const clean = String(employeeNumber || '').trim();
+  if (!clean) return { duplicate: false };
+  const lower = clean.toLowerCase();
+  if (lower === 'emp-001' && excludeEmployeeId !== 'EMP-001') {
+    return { duplicate: true, message: `Employee ID "${clean}" is reserved for the company administrator.` };
+  }
+  const [detDup, rosterDup] = await Promise.all([
+    runner.query(
+      `SELECT employee_id FROM public.employee_details
+        WHERE company_id = $1 AND lower(btrim(employee_number)) = $2
+          AND ($3::text IS NULL OR employee_id <> $3::text)
+        LIMIT 1`,
+      [companyId, lower, excludeEmployeeId]
+    ),
+    runner.query(
+      `SELECT id FROM public.employee_roster
+        WHERE company_id = $1 AND lower(btrim(id)) = $2
+          AND ($3::text IS NULL OR id <> $3::text)
+        LIMIT 1`,
+      [companyId, lower, excludeEmployeeId]
+    ),
+  ]);
+  if (detDup.rows.length > 0 || rosterDup.rows.length > 0) {
+    return {
+      duplicate: true,
+      message: `Employee ID "${clean}" is already assigned to another employee. Please choose a unique Employee ID.`,
+    };
+  }
+  return { duplicate: false };
+}
+
+function normalizeClassificationPayload(input = {}) {
+  const hasResidency = Object.prototype.hasOwnProperty.call(input, 'residency_status');
+  const hasWorkPass = Object.prototype.hasOwnProperty.call(input, 'work_pass_type');
+  const hasFwl =
+    Object.prototype.hasOwnProperty.call(input, 'fwl_applicability') ||
+    Object.prototype.hasOwnProperty.call(input, 'fwl_rate_value');
+
+  if (!hasResidency && !hasWorkPass && !hasFwl) return { ok: true, fields: {} };
+
+  const fields = {};
+  let canonical = '';
+  if (hasResidency) {
+    const raw = String(input.residency_status || '').trim();
+    if (!raw) {
+      fields.residency_status = null;
+    } else {
+      canonical = normalizeResidency(raw);
+      if (!canonical || !RESIDENCY_OPTIONS.includes(canonical)) {
+        return {
+          ok: false,
+          message: `Invalid residential status "${raw}". Choose Singapore Citizen, Singapore PR, or Foreign Employee.`,
+        };
+      }
+      fields.residency_status = canonical;
+      const legacyPass = extractLegacyWorkPass(raw);
+      if (canonical === 'Foreign Employee' && legacyPass && !String(input.work_pass_type || '').trim()) {
+        fields.work_pass_type = legacyPass;
+      }
+    }
+  }
+
+  if (canonical === 'Singapore Citizen') {
+    fields.work_pass_type = null;
+    fields.pr_effective_date = null;
+    fields.cpf_eligibility = 'Eligible';
+    fields.cpf_contribution_config = 'FULL';
+    fields.fwl_applicability = 'No';
+    fields.fwl_rate_value = null;
+    return { ok: true, fields };
+  }
+
+  if (canonical === 'Singapore PR') {
+    fields.work_pass_type = null;
+    fields.cpf_eligibility = 'Eligible';
+    if (!fields.cpf_contribution_config && Object.prototype.hasOwnProperty.call(input, 'cpf_contribution_config')) {
+      const cfg = String(input.cpf_contribution_config || '').trim().toUpperCase();
+      fields.cpf_contribution_config = ['FULL', 'GRADUATED'].includes(cfg) ? cfg : 'FULL';
+    }
+    fields.fwl_applicability = 'No';
+    fields.fwl_rate_value = null;
+    return { ok: true, fields };
+  }
+
+  if (canonical === 'Foreign Employee') {
+    fields.pr_effective_date = null;
+    fields.cpf_eligibility = 'Not Applicable';
+    fields.cpf_contribution_config = null;
+    const rawPass = String(fields.work_pass_type ?? input.work_pass_type ?? '').trim();
+    if (rawPass && !WORK_PASS_TYPES.includes(rawPass)) {
+      return { ok: false, message: `Invalid work pass type "${rawPass}".` };
+    }
+    fields.work_pass_type = rawPass || null;
+  } else if (hasWorkPass) {
+    const rawPass = String(input.work_pass_type || '').trim();
+    if (rawPass && !WORK_PASS_TYPES.includes(rawPass)) {
+      return { ok: false, message: `Invalid work pass type "${rawPass}".` };
+    }
+    fields.work_pass_type = rawPass || null;
+  }
+
+  if (hasFwl || canonical === 'Foreign Employee') {
+    const fwlRaw = String(input.fwl_applicability ?? '').trim();
+    const isLiable = fwlRaw === 'Yes' || fwlRaw.toLowerCase() === 'true';
+    if (fwlRaw !== '') fields.fwl_applicability = isLiable ? 'Yes' : 'No';
+    if (isLiable) {
+      const rawAmt = String(input.fwl_rate_value ?? '').replace(/,/g, '').trim();
+      if (rawAmt !== '') {
+        const num = Number(rawAmt);
+        if (!Number.isFinite(num) || num < 0) {
+          return { ok: false, message: 'Foreign Worker Levy amount must be a valid non-negative number (SGD).' };
+        }
+        fields.fwl_rate_value = num.toFixed(2);
+      } else {
+        fields.fwl_rate_value = null;
+      }
+      fields.fwl_period = input.fwl_period || 'Monthly';
+    } else if (fwlRaw !== '') {
+      fields.fwl_rate_value = null;
+    }
+  }
+
+  return { ok: true, fields };
+}
 
 export const employeesRouter = Router();
 employeesRouter.use(requireAuth, requireMfa, requireCompany);
@@ -88,7 +264,7 @@ employeesRouter.get(
   '/',
   asyncHandler(async (req, res) => {
     const companyId = req.company.companyId;
-    const [adminRow, rosterRes, loginsRes, sitesRes, membersRes] = await Promise.all([
+    const [adminRow, rosterRes, loginsRes, sitesRes, membersRes, empNumbersRes] = await Promise.all([
       getAdminEmployeeRow(companyId, req.company.companyName),
       query('SELECT * FROM public.employee_roster WHERE company_id = $1 ORDER BY position ASC, created_at ASC', [
         companyId,
@@ -119,9 +295,14 @@ employeesRouter.get(
           ORDER BY l.is_hq DESC, l.name ASC`,
         [companyId]
       ).catch(() => ({ rows: [] })),
+      query(
+        'SELECT employee_id, employee_number, preferred_name FROM public.employee_details WHERE company_id = $1',
+        [companyId]
+      ).catch(() => ({ rows: [] })),
     ]);
 
     const loginMap = new Map(loginsRes.rows.map((l) => [l.employee_id, l]));
+    const detailMetaMap = new Map(empNumbersRes.rows.map((d) => [d.employee_id, d]));
     const siteMap = new Map();
     for (const row of membersRes.rows) {
       if (!siteMap.has(row.employee_id)) siteMap.set(row.employee_id, []);
@@ -135,8 +316,11 @@ employeesRouter.get(
 
     const attachSites = (emp) => {
       const assignedSites = siteMap.get(emp.id) || [];
+      const meta = detailMetaMap.get(emp.id);
       return {
         ...emp,
+        employeeNumber: meta?.employee_number || emp.id,
+        preferredName: meta?.preferred_name || '',
         assignedSites,
         assignedSiteIds: assignedSites.map((s) => s.id),
       };
@@ -223,6 +407,14 @@ employeesRouter.put(
 );
 
 employeesRouter.get(
+  '/next-id',
+  asyncHandler(async (req, res) => {
+    const { nextId } = await computeNextEmployeeId({ query }, req.company.companyId);
+    res.json({ success: true, nextId });
+  })
+);
+
+employeesRouter.get(
   '/count',
   asyncHandler(async (req, res) => {
     const cnt = await query('SELECT COUNT(*)::int AS cnt FROM public.employee_roster WHERE company_id = $1', [
@@ -244,6 +436,11 @@ employeesRouter.post(
       return res.json({ success: false, message: 'A valid work email is required.' });
     }
 
+    const empNumCheck = validateEmployeeNumber(body.employeeNumber ?? body.employee_number ?? '');
+    if (!empNumCheck.valid) {
+      return res.status(400).json({ success: false, code: 'INVALID_EMPLOYEE_ID', message: empNumCheck.message });
+    }
+
     const companyId = req.company.companyId;
     const dup = await query(
       'SELECT id FROM public.employee_roster WHERE company_id = $1 AND lower(email) = $2 LIMIT 1',
@@ -253,56 +450,138 @@ employeesRouter.post(
       return res.json({ success: false, message: 'An employee with this email already exists.' });
     }
 
-    const created = await withTransaction(async (client) => {
-      const existing = await client.query(
-        'SELECT id, position FROM public.employee_roster WHERE company_id = $1',
-        [companyId]
-      );
-      let maxNum = 1;
-      let maxPos = 0;
-      for (const r of existing.rows) {
-        const m = /^EMP-(\d+)$/i.exec(r.id);
-        if (m) maxNum = Math.max(maxNum, Number(m[1]));
-        maxPos = Math.max(maxPos, Number(r.position || 0));
-      }
-      const nextId = `EMP-${String(maxNum + 1).padStart(3, '0')}`;
-      const ins = await client.query(
-        `INSERT INTO public.employee_roster
-          (company_id, id, position, name, first_name, last_name, email, department, role, app_role,
-           manager, phone, site, address, joined_date, nationality, gender, date_of_birth, status, avatar,
-           company_name, legal_entity_name, industry, company_size, updated_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Employee',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,NOW())
-         RETURNING *`,
-        [
-          companyId,
-          nextId,
-          maxPos + 1,
-          name,
-          body.firstName || name.split(' ')[0] || '',
-          body.lastName || name.split(' ').slice(1).join(' ') || '',
-          email,
-          body.department || 'Unassigned',
-          body.role || 'Employee',
-          body.manager || '',
-          body.phone || '',
-          body.site || 'Headquarters',
-          body.address || '',
-          body.joinedDate || new Date().toISOString().slice(0, 10),
-          body.nationality || '',
-          body.gender || '',
-          body.dateOfBirth || '',
-          body.status || 'Active',
-          body.avatar || null,
-          req.company.companyName || '',
-          req.company.legalCompanyName || '',
-          req.company.sector || '',
-          req.company.employeeCount || '',
-        ]
-      );
-      return ins.rows[0];
+    // Optional classification validation on onboard
+    const classResult = normalizeClassificationPayload({
+      ...(body.residencyStatus !== undefined || body.residency_status !== undefined
+        ? { residency_status: body.residencyStatus ?? body.residency_status }
+        : {}),
+      ...(body.workPassType !== undefined || body.work_pass_type !== undefined
+        ? { work_pass_type: body.workPassType ?? body.work_pass_type }
+        : {}),
+      ...(body.cpfContributionConfig !== undefined || body.cpf_contribution_config !== undefined
+        ? { cpf_contribution_config: body.cpfContributionConfig ?? body.cpf_contribution_config }
+        : {}),
+      ...(body.fwlApplicability !== undefined || body.fwl_applicability !== undefined
+        ? { fwl_applicability: body.fwlApplicability ?? body.fwl_applicability }
+        : {}),
+      ...(body.fwlRateValue !== undefined || body.fwl_rate_value !== undefined
+        ? { fwl_rate_value: body.fwlRateValue ?? body.fwl_rate_value }
+        : {}),
     });
+    if (!classResult.ok) {
+      return res.status(400).json({ success: false, message: classResult.message });
+    }
 
-    res.json({ success: true, employee: mapRosterRow(created) });
+    let created;
+    try {
+      created = await withTransaction(async (client) => {
+        const { nextId, nextPosition } = await computeNextEmployeeId(client, companyId);
+        const requestedEmpNum = empNumCheck.value || nextId;
+        const dupId = await checkDuplicateEmployeeNumber(client, companyId, requestedEmpNum, null);
+        if (dupId.duplicate) {
+          const err = new Error(dupId.message);
+          err.statusCode = 409;
+          err.code = 'DUPLICATE_EMPLOYEE_ID';
+          throw err;
+        }
+
+        const ins = await client.query(
+          `INSERT INTO public.employee_roster
+            (company_id, id, position, name, first_name, last_name, email, department, role, app_role,
+             manager, phone, site, address, joined_date, nationality, gender, date_of_birth, status, avatar,
+             company_name, legal_entity_name, industry, company_size, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Employee',$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,NOW())
+           RETURNING *`,
+          [
+            companyId,
+            nextId,
+            nextPosition,
+            name,
+            body.firstName || name.split(' ')[0] || '',
+            body.lastName || name.split(' ').slice(1).join(' ') || '',
+            email,
+            body.department || 'Unassigned',
+            body.role || 'Employee',
+            body.manager || '',
+            body.phone || '',
+            body.site || 'Headquarters',
+            body.address || '',
+            body.joinedDate || new Date().toISOString().slice(0, 10),
+            body.nationality || '',
+            body.gender || '',
+            body.dateOfBirth || '',
+            body.status || 'Active',
+            body.avatar || null,
+            req.company.companyName || '',
+            req.company.legalCompanyName || '',
+            req.company.sector || '',
+            req.company.employeeCount || '',
+          ]
+        );
+
+        const cf = classResult.fields || {};
+        await client.query(
+          `INSERT INTO public.employee_details
+            (company_id, employee_id, employee_number, legal_name, preferred_name, first_name, last_name,
+             work_email, main_department, designation, personal_mobile_number, joined_date, status,
+             residency_status, pr_effective_date, work_pass_type, cpf_eligibility, cpf_contribution_config,
+             fwl_applicability, fwl_rate_value, fwl_period, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,NOW())
+           ON CONFLICT (company_id, employee_id) DO UPDATE SET
+             employee_number = EXCLUDED.employee_number,
+             updated_at = NOW()`,
+          [
+            companyId,
+            nextId,
+            requestedEmpNum,
+            String(body.legalName || body.legal_name || '').trim() || null,
+            String(body.preferredName || body.preferred_name || '').trim() || null,
+            body.firstName || name.split(' ')[0] || '',
+            body.lastName || name.split(' ').slice(1).join(' ') || '',
+            email,
+            body.department || 'Unassigned',
+            body.role || 'Employee',
+            body.phone || '',
+            body.joinedDate || new Date().toISOString().slice(0, 10),
+            body.status || 'Active',
+            cf.residency_status || null,
+            body.prEffectiveDate || body.pr_effective_date || cf.pr_effective_date || null,
+            cf.work_pass_type || null,
+            cf.cpf_eligibility || null,
+            cf.cpf_contribution_config || null,
+            cf.fwl_applicability || null,
+            cf.fwl_rate_value || null,
+            cf.fwl_period || null,
+          ]
+        );
+        // Default salary_currency to SGD for all newly onboarded employees (FR-08)
+        await client.query(
+          `UPDATE public.employee_details
+              SET salary_currency = COALESCE(NULLIF(btrim(salary_currency), ''), 'SGD')
+            WHERE company_id = $1 AND employee_id = $2`,
+          [companyId, nextId]
+        );
+
+        return { row: ins.rows[0], employeeNumber: requestedEmpNum };
+      });
+    } catch (err) {
+      if (err?.code === 'DUPLICATE_EMPLOYEE_ID' || err?.code === '23505') {
+        const msg =
+          err.code === 'DUPLICATE_EMPLOYEE_ID'
+            ? err.message
+            : 'That Employee ID is already assigned to another employee. Please choose a unique Employee ID.';
+        return res.status(409).json({ success: false, code: 'DUPLICATE_EMPLOYEE_ID', message: msg });
+      }
+      throw err;
+    }
+
+    res.json({
+      success: true,
+      employee: {
+        ...mapRosterRow(created.row),
+        employeeNumber: created.employeeNumber,
+      },
+    });
   })
 );
 
@@ -388,10 +667,21 @@ employeesRouter.get(
           : String(rawDetails.joined_date).slice(0, 10);
     }
 
+    const statutoryDecision = evaluateResidencyDecision({
+      residency_status: rawDetails.residency_status,
+      date_of_birth: rawDetails.date_of_birth || employee.dateOfBirth,
+      pr_effective_date: rawDetails.pr_effective_date,
+      work_pass_type: rawDetails.work_pass_type || extractLegacyWorkPass(rawDetails.residency_status),
+      cpf_arrangement: rawDetails.cpf_contribution_config,
+      levy_liable: rawDetails.fwl_applicability === 'Yes',
+      levy_amount_sgd: rawDetails.fwl_rate_value,
+    });
+
     res.json({
       success: true,
       employee,
       details: rawDetails,
+      statutoryDecision,
     });
   })
 );
@@ -459,7 +749,39 @@ employeesRouter.put(
     validCols.delete('employee_id');
     validCols.delete('updated_at');
 
-    const detailsInput = data.details && typeof data.details === 'object' ? data.details : data;
+    const rawDetailsInput = data.details && typeof data.details === 'object' ? { ...data.details } : { ...data };
+
+    // Validate Employee ID (employee_number) format & uniqueness before saving
+    if (Object.prototype.hasOwnProperty.call(rawDetailsInput, 'employee_number')) {
+      const empNumCheck = validateEmployeeNumber(rawDetailsInput.employee_number);
+      if (!empNumCheck.valid) {
+        return res.status(400).json({ success: false, code: 'INVALID_EMPLOYEE_ID', message: empNumCheck.message });
+      }
+      if (empNumCheck.value) {
+        const dupId = await checkDuplicateEmployeeNumber({ query }, companyId, empNumCheck.value, empId);
+        if (dupId.duplicate) {
+          return res.status(409).json({ success: false, code: 'DUPLICATE_EMPLOYEE_ID', message: dupId.message });
+        }
+        rawDetailsInput.employee_number = empNumCheck.value;
+      } else {
+        rawDetailsInput.employee_number = null;
+      }
+    }
+
+    // Normalize residency/pass/CPF/levy classification fields (NO hardcoded statutory rates)
+    const classResult = normalizeClassificationPayload(rawDetailsInput);
+    if (!classResult.ok) {
+      return res.status(400).json({ success: false, message: classResult.message });
+    }
+    const detailsInput = { ...rawDetailsInput, ...classResult.fields };
+    // FR-08: Default empty/unspecified salary_currency to SGD on save without altering existing rows
+    if (
+      Object.prototype.hasOwnProperty.call(detailsInput, 'basic_salary') &&
+      !String(detailsInput.salary_currency || '').trim()
+    ) {
+      detailsInput.salary_currency = 'SGD';
+    }
+
     const cols = [];
     const vals = [companyId, empId];
     for (const [k, v] of Object.entries(detailsInput)) {
@@ -473,12 +795,23 @@ employeesRouter.put(
       const insertCols = ['company_id', 'employee_id', ...cols].join(', ');
       const placeholders = vals.map((_, i) => `$${i + 1}`).join(', ');
       const updates = cols.map((c) => `${c} = EXCLUDED.${c}`).join(', ');
-      await query(
-        `INSERT INTO public.employee_details (${insertCols}, updated_at)
-         VALUES (${placeholders}, NOW())
-         ON CONFLICT (company_id, employee_id) DO UPDATE SET ${updates}, updated_at = NOW()`,
-        vals
-      );
+      try {
+        await query(
+          `INSERT INTO public.employee_details (${insertCols}, updated_at)
+           VALUES (${placeholders}, NOW())
+           ON CONFLICT (company_id, employee_id) DO UPDATE SET ${updates}, updated_at = NOW()`,
+          vals
+        );
+      } catch (err) {
+        if (err?.code === '23505' && String(err?.constraint || '').includes('emp_number')) {
+          return res.status(409).json({
+            success: false,
+            code: 'DUPLICATE_EMPLOYEE_ID',
+            message: `Employee ID "${detailsInput.employee_number}" is already assigned to another employee.`,
+          });
+        }
+        throw err;
+      }
     }
 
     // Keep EMP-001 synced with owner's public.profiles so Settings -> Personal Info never drifts
@@ -527,6 +860,225 @@ employeesRouter.put(
     }
 
     res.json({ success: true, message: 'Employee profile saved.' });
+  })
+);
+
+function computeTotalExperienceYears(rows, asOfDate = new Date()) {
+  const intervals = [];
+  for (const r of rows) {
+    if (!r.start_date) continue;
+    const start = new Date(`${String(r.start_date).slice(0, 10)}T00:00:00Z`).getTime();
+    const endRaw = r.is_ongoing || !r.end_date
+      ? asOfDate.toISOString().slice(0, 10)
+      : String(r.end_date).slice(0, 10);
+    const end = new Date(`${endRaw}T00:00:00Z`).getTime();
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) continue;
+    intervals.push([start, end]);
+  }
+  if (intervals.length === 0) return 0;
+  intervals.sort((a, b) => a[0] - b[0]);
+  const merged = [intervals[0]];
+  for (let i = 1; i < intervals.length; i += 1) {
+    const [s, e] = intervals[i];
+    const last = merged[merged.length - 1];
+    if (s <= last[1]) {
+      last[1] = Math.max(last[1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  const totalDays = merged.reduce((sum, [s, e]) => sum + Math.round((e - s) / 86400000), 0);
+  return Math.round((totalDays / 365.25) * 10) / 10;
+}
+
+function mapHistoryRow(r) {
+  return {
+    id: r.id,
+    employeeId: r.employee_id,
+    employerName: r.employer_name,
+    designation: r.designation,
+    industry: r.industry || '',
+    country: r.country,
+    startDate: r.start_date ? String(r.start_date).slice(0, 10) : '',
+    endDate: r.end_date ? String(r.end_date).slice(0, 10) : '',
+    isOngoing: Boolean(r.is_ongoing),
+    responsibilities: r.responsibilities || '',
+    reasonForLeaving: r.reason_for_leaving || '',
+    certificateFileId: r.certificate_file_id || '',
+    certificateFileName: r.certificate_file_name || '',
+    updatedAt: r.updated_at,
+  };
+}
+
+employeesRouter.get(
+  '/:employeeId/employment-history',
+  asyncHandler(async (req, res) => {
+    const companyId = req.company.companyId;
+    const empId = req.params.employeeId;
+    const result = await query(
+      `SELECT id, employee_id, employer_name, designation, industry, country,
+              start_date::text AS start_date, end_date::text AS end_date,
+              is_ongoing, responsibilities, reason_for_leaving,
+              certificate_file_id, certificate_file_name, updated_at
+         FROM public.employee_employment_history
+        WHERE company_id = $1 AND employee_id = $2
+        ORDER BY is_ongoing DESC, start_date DESC`,
+      [companyId, empId]
+    );
+    const entries = result.rows.map(mapHistoryRow);
+    const totalExperienceYears = computeTotalExperienceYears(result.rows);
+    res.json({ success: true, entries, totalExperienceYears });
+  })
+);
+
+employeesRouter.post(
+  '/:employeeId/employment-history',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const companyId = req.company.companyId;
+    const empId = req.params.employeeId;
+    const body = req.body || {};
+    const employerName = String(body.employerName || body.employer_name || '').trim();
+    const designation = String(body.designation || '').trim();
+    const country = String(body.country || '').trim();
+    const startDate = String(body.startDate || body.start_date || '').trim().slice(0, 10);
+    const isOngoing = Boolean(body.isOngoing ?? body.is_ongoing);
+    const endDate = isOngoing ? null : (String(body.endDate || body.end_date || '').trim().slice(0, 10) || null);
+
+    if (!employerName || !designation || !country || !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Employer name, designation, country, and start date are required.',
+      });
+    }
+    if (endDate && (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate)) {
+      return res.status(400).json({
+        success: false,
+        message: 'End date must be on or after the start date.',
+      });
+    }
+
+    const ins = await query(
+      `INSERT INTO public.employee_employment_history
+        (company_id, employee_id, employer_name, designation, industry, country,
+         start_date, end_date, is_ongoing, responsibilities, reason_for_leaving,
+         certificate_file_id, certificate_file_name, created_by, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7::date,$8::date,$9,$10,$11,$12,$13,$14,NOW())
+       RETURNING id, employee_id, employer_name, designation, industry, country,
+                 start_date::text AS start_date, end_date::text AS end_date,
+                 is_ongoing, responsibilities, reason_for_leaving,
+                 certificate_file_id, certificate_file_name, updated_at`,
+      [
+        companyId,
+        empId,
+        employerName,
+        designation,
+        String(body.industry || '').trim() || null,
+        country,
+        startDate,
+        endDate,
+        isOngoing,
+        String(body.responsibilities || '').trim() || null,
+        String(body.reasonForLeaving || body.reason_for_leaving || '').trim() || null,
+        String(body.certificateFileId || body.certificate_file_id || '').trim() || null,
+        String(body.certificateFileName || body.certificate_file_name || '').trim() || null,
+        req.auth.userId,
+      ]
+    );
+    const allRes = await query(
+      `SELECT start_date::text AS start_date, end_date::text AS end_date, is_ongoing
+         FROM public.employee_employment_history WHERE company_id = $1 AND employee_id = $2`,
+      [companyId, empId]
+    );
+    const totalExperienceYears = computeTotalExperienceYears(allRes.rows);
+    res.json({ success: true, entry: mapHistoryRow(ins.rows[0]), totalExperienceYears });
+  })
+);
+
+employeesRouter.put(
+  '/:employeeId/employment-history/:entryId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const companyId = req.company.companyId;
+    const { employeeId: empId, entryId } = req.params;
+    const body = req.body || {};
+    const employerName = String(body.employerName || body.employer_name || '').trim();
+    const designation = String(body.designation || '').trim();
+    const country = String(body.country || '').trim();
+    const startDate = String(body.startDate || body.start_date || '').trim().slice(0, 10);
+    const isOngoing = Boolean(body.isOngoing ?? body.is_ongoing);
+    const endDate = isOngoing ? null : (String(body.endDate || body.end_date || '').trim().slice(0, 10) || null);
+
+    if (!employerName || !designation || !country || !/^\d{4}-\d{2}-\d{2}$/.test(startDate)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Employer name, designation, country, and start date are required.',
+      });
+    }
+    if (endDate && (!/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate < startDate)) {
+      return res.status(400).json({
+        success: false,
+        message: 'End date must be on or after the start date.',
+      });
+    }
+
+    const upd = await query(
+      `UPDATE public.employee_employment_history
+          SET employer_name = $1, designation = $2, industry = $3, country = $4,
+              start_date = $5::date, end_date = $6::date, is_ongoing = $7,
+              responsibilities = $8, reason_for_leaving = $9,
+              certificate_file_id = $10, certificate_file_name = $11, updated_at = NOW()
+        WHERE id = $12 AND company_id = $13 AND employee_id = $14
+        RETURNING id, employee_id, employer_name, designation, industry, country,
+                  start_date::text AS start_date, end_date::text AS end_date,
+                  is_ongoing, responsibilities, reason_for_leaving,
+                  certificate_file_id, certificate_file_name, updated_at`,
+      [
+        employerName,
+        designation,
+        String(body.industry || '').trim() || null,
+        country,
+        startDate,
+        endDate,
+        isOngoing,
+        String(body.responsibilities || '').trim() || null,
+        String(body.reasonForLeaving || body.reason_for_leaving || '').trim() || null,
+        String(body.certificateFileId || body.certificate_file_id || '').trim() || null,
+        String(body.certificateFileName || body.certificate_file_name || '').trim() || null,
+        entryId,
+        companyId,
+        empId,
+      ]
+    );
+    if (upd.rows.length === 0) return res.status(404).json({ success: false, message: 'History record not found.' });
+    const allRes = await query(
+      `SELECT start_date::text AS start_date, end_date::text AS end_date, is_ongoing
+         FROM public.employee_employment_history WHERE company_id = $1 AND employee_id = $2`,
+      [companyId, empId]
+    );
+    const totalExperienceYears = computeTotalExperienceYears(allRes.rows);
+    res.json({ success: true, entry: mapHistoryRow(upd.rows[0]), totalExperienceYears });
+  })
+);
+
+employeesRouter.delete(
+  '/:employeeId/employment-history/:entryId',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const companyId = req.company.companyId;
+    const { employeeId: empId, entryId } = req.params;
+    const del = await query(
+      'DELETE FROM public.employee_employment_history WHERE id = $1 AND company_id = $2 AND employee_id = $3 RETURNING id',
+      [entryId, companyId, empId]
+    );
+    if (del.rows.length === 0) return res.status(404).json({ success: false, message: 'History record not found.' });
+    const allRes = await query(
+      `SELECT start_date::text AS start_date, end_date::text AS end_date, is_ongoing
+         FROM public.employee_employment_history WHERE company_id = $1 AND employee_id = $2`,
+      [companyId, empId]
+    );
+    const totalExperienceYears = computeTotalExperienceYears(allRes.rows);
+    res.json({ success: true, totalExperienceYears });
   })
 );
 

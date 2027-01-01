@@ -124,11 +124,13 @@ export async function getMfaStatus(userId) {
   };
 }
 
-export async function openSessionAndIssueTokens(user, clientInfo, mfaVerified) {
+export async function openSessionAndIssueTokens(user, clientInfo, mfaVerified, preferredCompanyId = null) {
+  const company = await getActiveCompany(user.id, preferredCompanyId);
+  const activeCompanyId = company?.companyId || null;
   const sessionId = crypto.randomUUID();
   await query(
-    `INSERT INTO public.user_sessions (id, user_id, browser, os, device_type, ip_address, user_agent)
-     VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+    `INSERT INTO public.user_sessions (id, user_id, browser, os, device_type, ip_address, user_agent, active_company_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
     [
       sessionId,
       user.id,
@@ -137,6 +139,7 @@ export async function openSessionAndIssueTokens(user, clientInfo, mfaVerified) {
       clientInfo?.deviceType || 'Desktop',
       clientInfo?.ip || '127.0.0.1',
       clientInfo?.userAgent || '',
+      activeCompanyId,
     ]
   );
 
@@ -155,9 +158,9 @@ export async function openSessionAndIssueTokens(user, clientInfo, mfaVerified) {
     email: user.email,
     sessionId,
     mfaVerified,
+    companyId: activeCompanyId,
   });
 
-  const company = await getActiveCompany(user.id);
   const mfa = await getMfaStatus(user.id);
 
   return {
@@ -337,11 +340,18 @@ export async function promoteSessionMfa(userId, sessionId, email, eventLabel = '
     'UPDATE public.app_refresh_tokens SET mfa_verified = TRUE WHERE session_id = $1 AND user_id = $2',
     [sessionId, userId]
   );
+  const sessRes = await query(
+    'SELECT active_company_id FROM public.user_sessions WHERE id = $1 AND user_id = $2 LIMIT 1',
+    [sessionId, userId]
+  );
+  const preferredCompanyId = sessRes.rows[0]?.active_company_id || null;
+  const company = await getActiveCompany(userId, preferredCompanyId);
   const accessToken = await issueAccessToken({
     userId,
     email,
     sessionId,
     mfaVerified: true,
+    companyId: company?.companyId || null,
   });
   const refreshToken = newRefreshToken();
   const refreshExpires = new Date(Date.now() + env.jwt.refreshTokenDays * 86400 * 1000);
@@ -351,7 +361,6 @@ export async function promoteSessionMfa(userId, sessionId, email, eventLabel = '
     [userId, sessionId, hashToken(refreshToken), refreshExpires]
   );
   const user = await findUserById(userId);
-  const company = await getActiveCompany(userId);
   const mfa = await getMfaStatus(userId);
   await recordSecurityLog(userId, eventLabel, 'Second-factor authentication completed.');
 

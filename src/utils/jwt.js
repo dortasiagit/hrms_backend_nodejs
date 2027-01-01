@@ -55,14 +55,16 @@ export async function getJwks() {
   return state.jwks;
 }
 
-export async function issueAccessToken({ userId, email, sessionId, mfaVerified }) {
+export async function issueAccessToken({ userId, email, sessionId, mfaVerified, companyId = null }) {
   const state = await ensureKeyPair();
   const expiresInSeconds = env.jwt.accessTokenMinutes * 60;
-  return new SignJWT({
+  const claims = {
     email,
     sid: sessionId,
     mfa: Boolean(mfaVerified),
-  })
+  };
+  if (companyId) claims.cid = String(companyId);
+  return new SignJWT(claims)
     .setProtectedHeader({ alg: 'RS256', kid: state.kid })
     .setIssuer(env.jwt.issuer)
     .setSubject(String(userId))

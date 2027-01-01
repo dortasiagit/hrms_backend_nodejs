@@ -3,7 +3,7 @@ import crypto from 'node:crypto';
 import { query } from '../../db/pool.js';
 import { env } from '../../config/env.js';
 import { asyncHandler } from '../../middleware/errors.js';
-import { requireAuth, getActiveCompany, recordSecurityLog } from '../../middleware/auth.js';
+import { requireAuth, getActiveCompany, getUserCompanies, recordSecurityLog } from '../../middleware/auth.js';
 import { getClientInfo } from '../../utils/userAgent.js';
 import {
   getJwks,
@@ -129,8 +129,9 @@ authPublicRouter.post(
     const mfa = await getMfaStatus(user.id);
     const mfaCleared = !mfa.hasAnyMfa;
     const result = await openSessionAndIssueTokens(user, getClientInfo(req), mfaCleared);
+    const companies = await getUserCompanies(user.id);
     await recordSecurityLog(user.id, 'login_success', 'Signed in with email and password.');
-    return res.json(result);
+    return res.json({ ...result, companies });
   })
 );
 
@@ -192,9 +193,10 @@ authPublicRouter.post(
     }
 
     const mfa = await getMfaStatus(user.id);
-    const result = await openSessionAndIssueTokens(user, getClientInfo(req), !mfa.hasAnyMfa);
-    await recordSecurityLog(user.id, 'login_success', `Employee login (${link.employee_id}).`);
-    return res.json(result);
+    const result = await openSessionAndIssueTokens(user, getClientInfo(req), !mfa.hasAnyMfa, companyId);
+    const companies = await getUserCompanies(user.id);
+    await recordSecurityLog(user.id, 'login_success', `Employee login (${link.employee_id}) for company ${companyId}.`);
+    return res.json({ ...result, companies });
   })
 );
 
@@ -349,12 +351,13 @@ authPublicRouter.post(
     }
 
     const sessRes = await query(
-      'SELECT COUNT(*)::int AS cnt FROM public.user_sessions WHERE id = $1 AND user_id = $2 AND is_revoked = FALSE',
+      'SELECT active_company_id FROM public.user_sessions WHERE id = $1 AND user_id = $2 AND is_revoked = FALSE LIMIT 1',
       [rt.session_id, rt.user_id]
     );
-    if ((sessRes.rows[0]?.cnt || 0) === 0) {
+    if (sessRes.rows.length === 0) {
       return res.status(401).json({ success: false, message: 'Session has been revoked.' });
     }
+    const preferredCompanyId = sessRes.rows[0].active_company_id || null;
 
     // Rotate refresh token
     await query('UPDATE public.app_refresh_tokens SET revoked_at = NOW() WHERE id = $1', [rt.id]);
@@ -364,6 +367,8 @@ authPublicRouter.post(
     if (!user || !user.active) {
       return res.status(401).json({ success: false, message: 'Account not found or inactive.' });
     }
+
+    const company = await getActiveCompany(user.id, preferredCompanyId);
 
     const nextRefresh = newRefreshToken();
     const expiresAt = new Date(Date.now() + env.jwt.refreshTokenDays * 86400 * 1000);
@@ -378,9 +383,9 @@ authPublicRouter.post(
       email: user.email,
       sessionId: rt.session_id,
       mfaVerified: Boolean(rt.mfa_verified),
+      companyId: company?.companyId || null,
     });
 
-    const company = await getActiveCompany(user.id);
     return res.json({
       success: true,
       accessToken,
@@ -452,21 +457,84 @@ authResourceRouter.get(
       return res.status(401).json({ success: false, message: 'User not found.' });
     }
     const sessRes = await query(
-      'SELECT COUNT(*)::int AS cnt FROM public.user_sessions WHERE id = $1 AND user_id = $2 AND is_revoked = FALSE',
+      'SELECT active_company_id FROM public.user_sessions WHERE id = $1 AND user_id = $2 AND is_revoked = FALSE LIMIT 1',
       [req.auth.sessionId, req.auth.userId]
     );
-    if ((sessRes.rows[0]?.cnt || 0) === 0) {
+    if (sessRes.rows.length === 0) {
       return res.status(401).json({ success: false, message: 'Session has been revoked.' });
     }
+    const preferredCompanyId = req.auth.companyId || sessRes.rows[0].active_company_id || null;
 
-    const company = await getActiveCompany(user.id);
-    const mfa = await getMfaStatus(user.id);
+    const [company, companies, mfa] = await Promise.all([
+      getActiveCompany(user.id, preferredCompanyId),
+      getUserCompanies(user.id),
+      getMfaStatus(user.id),
+    ]);
 
     return res.json({
       success: true,
       sessionId: req.auth.sessionId,
       mfaVerified: req.auth.mfaVerified,
       mfaMethods: mfa,
+      companies,
+      user: toUserBean(user, {
+        companyId: company?.companyId || null,
+        companyName: company?.companyName || null,
+        companyLogoUrl: company?.logoUrl || null,
+        companyRole: company?.role || null,
+        loginRole: company?.loginRole || null,
+        isAdmin: Boolean(company?.isAdmin),
+        isSuperAdmin: Boolean(company?.isSuperAdmin),
+        mfaVerified: req.auth.mfaVerified,
+      }),
+    });
+  })
+);
+
+authResourceRouter.get(
+  '/my-companies',
+  asyncHandler(async (req, res) => {
+    const companies = await getUserCompanies(req.auth.userId);
+    const active = await getActiveCompany(req.auth.userId, req.auth.companyId || null);
+    return res.json({
+      success: true,
+      activeCompanyId: active?.companyId || null,
+      companies,
+    });
+  })
+);
+
+authResourceRouter.post(
+  '/switch-company',
+  asyncHandler(async (req, res) => {
+    const targetCompanyId = String(req.body?.companyId || '').trim();
+    if (!targetCompanyId) {
+      return res.status(400).json({ success: false, message: 'companyId is required.' });
+    }
+    const companies = await getUserCompanies(req.auth.userId);
+    const allowed = companies.find((c) => String(c.id) === targetCompanyId);
+    if (!allowed) {
+      return res.status(403).json({ success: false, message: 'You do not have access to this company.' });
+    }
+    await query(
+      'UPDATE public.user_sessions SET active_company_id = $1, last_active = NOW() WHERE id = $2 AND user_id = $3',
+      [targetCompanyId, req.auth.sessionId, req.auth.userId]
+    );
+    const user = await findUserById(req.auth.userId);
+    const company = await getActiveCompany(req.auth.userId, targetCompanyId);
+    const accessToken = await issueAccessToken({
+      userId: req.auth.userId,
+      email: req.auth.email,
+      sessionId: req.auth.sessionId,
+      mfaVerified: req.auth.mfaVerified,
+      companyId: targetCompanyId,
+    });
+    await recordSecurityLog(req.auth.userId, 'company_switch', `Switched active company to ${company?.companyName || targetCompanyId}.`);
+    return res.json({
+      success: true,
+      accessToken,
+      expiresIn: accessTokenSeconds(),
+      companies,
       user: toUserBean(user, {
         companyId: company?.companyId || null,
         companyName: company?.companyName || null,
