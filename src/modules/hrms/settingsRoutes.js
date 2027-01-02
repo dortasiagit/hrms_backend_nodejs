@@ -91,9 +91,11 @@ settingsRouter.post(
          VALUES ($1, $2, $3, $4, $5, NOW())`,
         [newCompanyId, name, legalName, sector, mobile]
       );
+      // Must match company_memberships_role_check: administrator | manager | member
+      // First administrator in a company is automatically resolved as owner & Super Admin
       await client.query(
         `INSERT INTO public.company_memberships (id, company_id, user_id, role)
-         VALUES ($1, $2, $3, 'owner')`,
+         VALUES ($1, $2, $3, 'administrator')`,
         [crypto.randomUUID(), newCompanyId, req.auth.userId]
       );
       await client.query(
@@ -131,10 +133,11 @@ settingsRouter.post(
         companyId: company?.companyId || newCompanyId,
         companyName: company?.companyName || name,
         companyLogoUrl: company?.logoUrl || null,
-        companyRole: company?.role || 'owner',
+        companyRole: company?.role || 'administrator',
         loginRole: company?.loginRole || 'Super Admin',
         isAdmin: true,
         isSuperAdmin: true,
+        isOwner: true,
         mfaVerified: req.auth.mfaVerified,
       }),
     });
