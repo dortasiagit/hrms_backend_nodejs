@@ -399,7 +399,10 @@ authPublicRouter.post(
         companyName: company?.companyName || null,
         companyLogoUrl: company?.logoUrl || null,
         companyRole: company?.role || null,
+        loginRole: company?.loginRole || null,
         isAdmin: Boolean(company?.isAdmin),
+        isSuperAdmin: Boolean(company?.isSuperAdmin),
+        isOwner: Boolean(company?.isOwner),
         mfaVerified: Boolean(rt.mfa_verified),
       }),
     });

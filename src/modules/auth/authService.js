@@ -178,7 +178,10 @@ export async function openSessionAndIssueTokens(user, clientInfo, mfaVerified, p
       companyName: company?.companyName || null,
       companyLogoUrl: company?.logoUrl || null,
       companyRole: company?.role || null,
+      loginRole: company?.loginRole || null,
       isAdmin: Boolean(company?.isAdmin),
+      isSuperAdmin: Boolean(company?.isSuperAdmin),
+      isOwner: Boolean(company?.isOwner),
       mfaVerified: Boolean(mfaVerified),
     }),
   };
@@ -379,7 +382,10 @@ export async function promoteSessionMfa(userId, sessionId, email, eventLabel = '
       companyName: company?.companyName || null,
       companyLogoUrl: company?.logoUrl || null,
       companyRole: company?.role || null,
+      loginRole: company?.loginRole || null,
       isAdmin: Boolean(company?.isAdmin),
+      isSuperAdmin: Boolean(company?.isSuperAdmin),
+      isOwner: Boolean(company?.isOwner),
       mfaVerified: true,
     }),
   };
