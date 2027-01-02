@@ -1,8 +1,10 @@
 import { Router } from 'express';
+import crypto from 'node:crypto';
 import multer from 'multer';
 import { query, withTransaction } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/errors.js';
-import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin } from '../../middleware/auth.js';
+import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin, getUserCompanies, getActiveCompany } from '../../middleware/auth.js';
+import { findUserByEmail } from '../auth/authService.js';
 import { saveStorageFile, readStorageFile, sanitizeSegment, contentTypeFromName } from '../../utils/storage.js';
 import {
   RESIDENCY_OPTIONS,
@@ -1079,6 +1081,226 @@ employeesRouter.delete(
     );
     const totalExperienceYears = computeTotalExperienceYears(allRes.rows);
     res.json({ success: true, totalExperienceYears });
+  })
+);
+
+employeesRouter.get(
+  '/:employeeId/companies',
+  requireAdmin,
+  asyncHandler(async (req, res) => {
+    const empId = req.params.employeeId;
+    const companyId = req.company.companyId;
+    const adminCompanies = await getUserCompanies(req.auth.userId);
+
+    let empEmail = '';
+    if (empId === 'EMP-001') {
+      const adminRow = await getAdminEmployeeRow(companyId, req.company.companyName);
+      empEmail = String(adminRow?.email || '').trim().toLowerCase();
+    } else {
+      const r = await query(
+        'SELECT email FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1',
+        [companyId, empId]
+      );
+      empEmail = String(r.rows[0]?.email || '').trim().toLowerCase();
+    }
+
+    let memberships = [];
+    if (empEmail) {
+      const user = await findUserByEmail(empEmail);
+      if (user) {
+        const memRes = await query(
+          `SELECT cm.company_id AS id, c.name, c.sector, cm.role,
+                  el.employee_id AS "employeeId", el.login_role AS "loginRole",
+                  COALESCE(el.blocked, FALSE) AS blocked
+             FROM public.company_memberships cm
+             JOIN public.companies c ON c.id = cm.company_id
+             LEFT JOIN public.employee_logins el
+               ON el.company_id = cm.company_id AND el.user_id = cm.user_id
+            WHERE cm.user_id = $1
+            ORDER BY cm.created_at ASC`,
+          [user.id]
+        );
+        memberships = memRes.rows;
+      }
+    }
+
+    res.json({
+      success: true,
+      hasLoginAccount: memberships.length > 0 || Boolean(empEmail && (await findUserByEmail(empEmail))),
+      email: empEmail,
+      companies: adminCompanies,
+      memberships,
+    });
+  })
+);
+
+employeesRouter.post(
+  '/:employeeId/grant-company',
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const empId = req.params.employeeId;
+    const sourceCompanyId = req.company.companyId;
+    const targetCompanyId = String(req.body?.targetCompanyId || '').trim();
+    const rawRole = String(req.body?.role || 'Employee').trim();
+    const loginRole = ['Super Admin', 'Admin', 'Employee'].includes(rawRole) ? rawRole : 'Employee';
+    const membershipRole = loginRole === 'Employee' ? 'member' : 'administrator';
+
+    if (!targetCompanyId) {
+      return res.status(400).json({ success: false, message: 'Select a target company.' });
+    }
+    const targetAccess = await getActiveCompany(req.auth.userId, targetCompanyId);
+    if (!targetAccess || String(targetAccess.companyId) !== targetCompanyId || !targetAccess.isSuperAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'You must be a Super Admin of the target company to grant access.',
+      });
+    }
+
+    let emp = null;
+    if (empId === 'EMP-001') {
+      emp = await getAdminEmployeeRow(sourceCompanyId, req.company.companyName);
+    } else {
+      const rRes = await query(
+        'SELECT * FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1',
+        [sourceCompanyId, empId]
+      );
+      if (rRes.rows.length > 0) emp = mapRosterRow(rRes.rows[0]);
+    }
+    if (!emp || !emp.email) {
+      return res.status(404).json({ success: false, message: 'Employee or work email not found.' });
+    }
+
+    const user = await findUserByEmail(String(emp.email).trim().toLowerCase());
+    if (!user) {
+      return res.status(400).json({
+        success: false,
+        message: 'Create a login account for this employee first before granting access to another company.',
+      });
+    }
+
+    const granted = await withTransaction(async (client) => {
+      const existingRoster = await client.query(
+        'SELECT id FROM public.employee_roster WHERE company_id = $1 AND lower(email) = $2 LIMIT 1',
+        [targetCompanyId, emp.email.toLowerCase()]
+      );
+      let targetEmpId = existingRoster.rows[0]?.id || null;
+      if (!targetEmpId) {
+        const { nextId, nextPosition } = await computeNextEmployeeId(client, targetCompanyId);
+        targetEmpId = nextId;
+        await client.query(
+          `INSERT INTO public.employee_roster
+            (company_id, id, position, name, first_name, last_name, email, department, role, app_role,
+             phone, site, joined_date, nationality, gender, status, company_name, updated_at)
+           VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'Employee',$10,'Headquarters',$11,$12,$13,'Active',$14,NOW())`,
+          [
+            targetCompanyId,
+            targetEmpId,
+            nextPosition,
+            emp.name,
+            emp.firstName || emp.name.split(' ')[0] || '',
+            emp.lastName || emp.name.split(' ').slice(1).join(' ') || '',
+            emp.email.toLowerCase(),
+            emp.department || 'Unassigned',
+            emp.role || 'Employee',
+            emp.phone || '',
+            emp.joinedDate || new Date().toISOString().slice(0, 10),
+            emp.nationality || '',
+            emp.gender || '',
+            targetAccess.companyName || '',
+          ]
+        );
+      }
+
+      await client.query(
+        `INSERT INTO public.company_memberships (id, company_id, user_id, role)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (company_id, user_id) DO UPDATE SET role = EXCLUDED.role`,
+        [crypto.randomUUID(), targetCompanyId, user.id, membershipRole]
+      );
+      await client.query(
+        `INSERT INTO public.employee_logins
+          (company_id, employee_id, user_id, login_role, blocked, must_change_password, activated_at, updated_at)
+         VALUES ($1,$2,$3,$4,FALSE,FALSE,NOW(),NOW())
+         ON CONFLICT (company_id, employee_id) DO UPDATE SET
+           user_id = EXCLUDED.user_id, login_role = EXCLUDED.login_role,
+           blocked = FALSE, deactivated_at = NULL, updated_at = NOW()`,
+        [targetCompanyId, targetEmpId, user.id, loginRole]
+      );
+      return targetEmpId;
+    });
+
+    res.json({
+      success: true,
+      targetCompanyId,
+      targetCompanyName: targetAccess.companyName,
+      targetEmployeeId: granted,
+      loginRole,
+      message: `${emp.name} can now access ${targetAccess.companyName} as ${loginRole}.`,
+    });
+  })
+);
+
+employeesRouter.delete(
+  '/:employeeId/revoke-company/:targetCompanyId',
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const { employeeId: empId, targetCompanyId } = req.params;
+    const sourceCompanyId = req.company.companyId;
+    const targetAccess = await getActiveCompany(req.auth.userId, targetCompanyId);
+    if (!targetAccess || String(targetAccess.companyId) !== targetCompanyId || !targetAccess.isSuperAdmin) {
+      return res.status(403).json({
+        success: false,
+        message: 'You must be a Super Admin of the target company to revoke access.',
+      });
+    }
+
+    let empEmail = '';
+    if (empId === 'EMP-001') {
+      const adminRow = await getAdminEmployeeRow(sourceCompanyId, req.company.companyName);
+      empEmail = String(adminRow?.email || '').trim().toLowerCase();
+    } else {
+      const r = await query(
+        'SELECT email FROM public.employee_roster WHERE company_id = $1 AND id = $2 LIMIT 1',
+        [sourceCompanyId, empId]
+      );
+      empEmail = String(r.rows[0]?.email || '').trim().toLowerCase();
+    }
+    const user = empEmail ? await findUserByEmail(empEmail) : null;
+    if (!user) {
+      return res.status(404).json({ success: false, message: 'Login account not found.' });
+    }
+    const ownerRes = await query(
+      `SELECT user_id FROM public.company_memberships
+        WHERE company_id = $1 AND lower(role) IN ('owner', 'admin', 'administrator', 'super_admin')
+        ORDER BY created_at ASC LIMIT 1`,
+      [targetCompanyId]
+    );
+    if (
+      String(ownerRes.rows[0]?.user_id || '') === String(user.id) ||
+      (String(user.id) === String(req.auth.userId) && String(targetCompanyId) === String(sourceCompanyId))
+    ) {
+      return res.status(400).json({ success: false, message: 'Cannot revoke the primary owner from their company.' });
+    }
+    const memCount = await query(
+      'SELECT COUNT(*)::int AS cnt FROM public.company_memberships WHERE user_id = $1',
+      [user.id]
+    );
+    if ((memCount.rows[0]?.cnt || 0) <= 1) {
+      return res.status(400).json({ success: false, message: 'Employee must belong to at least one company.' });
+    }
+
+    await withTransaction(async (client) => {
+      await client.query(
+        'DELETE FROM public.company_memberships WHERE company_id = $1 AND user_id = $2',
+        [targetCompanyId, user.id]
+      );
+      await client.query(
+        'UPDATE public.employee_logins SET blocked = TRUE, deactivated_at = NOW(), updated_at = NOW() WHERE company_id = $1 AND user_id = $2',
+        [targetCompanyId, user.id]
+      );
+    });
+
+    res.json({ success: true, message: `Access to ${targetAccess.companyName} revoked.` });
   })
 );
 

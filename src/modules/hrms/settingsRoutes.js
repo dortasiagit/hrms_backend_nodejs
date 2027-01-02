@@ -1,8 +1,10 @@
 import { Router } from 'express';
 import crypto from 'node:crypto';
-import { query } from '../../db/pool.js';
+import { query, withTransaction } from '../../db/pool.js';
 import { asyncHandler } from '../../middleware/errors.js';
-import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin } from '../../middleware/auth.js';
+import { requireAuth, requireMfa, requireCompany, requireAdmin, requireSuperAdmin, getUserCompanies, getActiveCompany } from '../../middleware/auth.js';
+import { issueAccessToken, accessTokenSeconds } from '../../utils/jwt.js';
+import { findUserById, toUserBean } from '../auth/authService.js';
 
 export const settingsRouter = Router();
 settingsRouter.use(requireAuth, requireMfa, requireCompany);
@@ -65,6 +67,77 @@ settingsRouter.put(
       ]
     );
     res.json({ success: true, company: upd.rows[0] });
+  })
+);
+
+// Create a brand-new legal entity / company under the current Super Admin and switch into it
+settingsRouter.post(
+  '/companies',
+  requireSuperAdmin,
+  asyncHandler(async (req, res) => {
+    const b = req.body || {};
+    const name = String(b.name || '').trim();
+    if (!name) {
+      return res.status(400).json({ success: false, message: 'Company name is required.' });
+    }
+    const legalName = String(b.legalName || name).trim() || name;
+    const sector = String(b.sector || 'Technology').trim() || 'Technology';
+    const mobile = String(b.mobile || '').trim() || null;
+    const newCompanyId = crypto.randomUUID();
+
+    await withTransaction(async (client) => {
+      await client.query(
+        `INSERT INTO public.companies (id, name, legal_name, sector, mobile, updated_at)
+         VALUES ($1, $2, $3, $4, $5, NOW())`,
+        [newCompanyId, name, legalName, sector, mobile]
+      );
+      await client.query(
+        `INSERT INTO public.company_memberships (id, company_id, user_id, role)
+         VALUES ($1, $2, $3, 'owner')`,
+        [crypto.randomUUID(), newCompanyId, req.auth.userId]
+      );
+      await client.query(
+        'UPDATE public.user_sessions SET active_company_id = $1, last_active = NOW() WHERE id = $2 AND user_id = $3',
+        [newCompanyId, req.auth.sessionId, req.auth.userId]
+      );
+    });
+
+    const [user, company, companies] = await Promise.all([
+      findUserById(req.auth.userId),
+      getActiveCompany(req.auth.userId, newCompanyId),
+      getUserCompanies(req.auth.userId),
+    ]);
+    const accessToken = await issueAccessToken({
+      userId: req.auth.userId,
+      email: req.auth.email,
+      sessionId: req.auth.sessionId,
+      mfaVerified: req.auth.mfaVerified,
+      companyId: newCompanyId,
+    });
+
+    res.status(201).json({
+      success: true,
+      company: {
+        id: newCompanyId,
+        name,
+        legalName,
+        sector,
+        mobile,
+      },
+      companies,
+      accessToken,
+      expiresIn: accessTokenSeconds(),
+      user: toUserBean(user, {
+        companyId: company?.companyId || newCompanyId,
+        companyName: company?.companyName || name,
+        companyLogoUrl: company?.logoUrl || null,
+        companyRole: company?.role || 'owner',
+        loginRole: company?.loginRole || 'Super Admin',
+        isAdmin: true,
+        isSuperAdmin: true,
+        mfaVerified: req.auth.mfaVerified,
+      }),
+    });
   })
 );
 
